@@ -80,12 +80,19 @@ impl SmtpCommand {
             });
         }
 
+        if raw_line.as_bytes().contains(&0) {
+            return Err(ProtoError::InvalidSyntax {
+                command: "CMD",
+                reason: "NUL byte not permitted in SMTP command".to_string(),
+            });
+        }
+
         let line = raw_line.trim_end_matches(['\r', '\n']);
         if line.trim().is_empty() {
             return Err(ProtoError::EmptyCommand);
         }
 
-        let (verb, rest) = split_verb(line);
+        let (verb, rest) = split_verb(line.trim_start());
         match verb.to_ascii_uppercase().as_str() {
             "HELO" => {
                 let domain = rest.trim();
@@ -229,29 +236,70 @@ fn split_verb(line: &str) -> (&str, &str) {
     }
 }
 
-fn strip_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    if input.len() >= prefix.len() && input[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&input[prefix.len()..])
-    } else {
-        None
+fn strip_keyword_colon<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
+    let trimmed = input.trim_start();
+    if !trimmed
+        .get(..keyword.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(keyword))
+    {
+        return None;
     }
+    let after_kw = trimmed[keyword.len()..].trim_start();
+    after_kw.strip_prefix(':')
 }
 
 fn extract_path_and_params(input: &str) -> (&str, &str) {
     let trimmed = input.trim_start();
     if trimmed.starts_with('<') {
-        if let Some(end) = trimmed.find('>') {
-            let path = &trimmed[..=end];
-            let rest = trimmed[end + 1..].trim_start();
-            return (path, rest);
+        let mut in_quotes = false;
+        let mut escaped = false;
+        for (idx, ch) in trimmed.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if in_quotes {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_quotes = false;
+                }
+            } else if ch == '"' {
+                in_quotes = true;
+            } else if ch == '>' {
+                let path = &trimmed[..=idx];
+                let rest = trimmed[idx + 1..].trim_start();
+                return (path, rest);
+            }
         }
+        return (trimmed, "");
+    }
+    if trimmed.starts_with('"') {
+        let mut in_quotes = true;
+        let mut escaped = false;
+        for (idx, ch) in trimmed.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if in_quotes {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_quotes = false;
+                }
+            } else if ch.is_whitespace() {
+                return (&trimmed[..idx], trimmed[idx..].trim_start());
+            }
+        }
+        return (trimmed, "");
     }
     split_verb(trimmed)
 }
 
 fn parse_mail_from(rest: &str) -> Result<SmtpCommand, ProtoError> {
     let after_from =
-        strip_prefix_ci(rest.trim_start(), "FROM:").ok_or_else(|| ProtoError::InvalidSyntax {
+        strip_keyword_colon(rest, "FROM").ok_or_else(|| ProtoError::InvalidSyntax {
             command: "MAIL",
             reason: "expected 'FROM:'".to_string(),
         })?;
@@ -323,11 +371,10 @@ fn parse_mail_from(rest: &str) -> Result<SmtpCommand, ProtoError> {
 }
 
 fn parse_rcpt_to(rest: &str) -> Result<SmtpCommand, ProtoError> {
-    let after_to =
-        strip_prefix_ci(rest.trim_start(), "TO:").ok_or_else(|| ProtoError::InvalidSyntax {
-            command: "RCPT",
-            reason: "expected 'TO:'".to_string(),
-        })?;
+    let after_to = strip_keyword_colon(rest, "TO").ok_or_else(|| ProtoError::InvalidSyntax {
+        command: "RCPT",
+        reason: "expected 'TO:'".to_string(),
+    })?;
 
     let (path_str, param_str) = extract_path_and_params(after_to);
     if path_str.is_empty() {

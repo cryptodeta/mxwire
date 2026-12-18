@@ -11,7 +11,8 @@ mod state;
 pub use address::{ForwardPath, Mailbox, ReversePath};
 pub use command::{BodyType, DsnReturn, MailParams, RcptParams, SmtpCommand, MAX_COMMAND_LINE_LEN};
 pub use dotstuff::{
-    dot_stuff, dot_unstuff_line, extract_headers, is_data_terminator, normalize_message_headers,
+    dot_stuff, dot_unstuff_line, extract_headers, has_bare_newline, is_data_terminator,
+    normalize_line_endings, normalize_message_headers,
 };
 pub use error::ProtoError;
 pub use extension::{AuthMechanism, EsmtpExtension};

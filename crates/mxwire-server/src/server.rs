@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,7 +6,7 @@ use mxwire_proto::{EnhancedStatusCode, SmtpReply};
 use rustls::ServerConfig as RustlsServerConfig;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Mutex, Semaphore};
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
@@ -15,13 +14,14 @@ use tracing::{info, warn};
 
 use crate::session::{handle_connection, SessionDeps};
 use crate::{
-    AcceptAllRecipientValidator, Authenticator, Greylister, ListenerConfig, ListenerMode, MailSink,
-    NoopSpamFilter, RecipientValidator, RejectAllAuthenticator, ServerConfig, ServerError,
-    SlidingWindowRateLimiter, SpamFilterHook,
+    AcceptAllRecipientValidator, Authenticator, BareNewlinePolicy, ConnectionGuard,
+    ConnectionGuardConfig, ConnectionRejectReason, Greylister, ListenerConfig, ListenerMode,
+    MailSink, NoopSpamFilter, RecipientValidator, RejectAllAuthenticator, ServerConfig,
+    ServerError, ServerMetrics, SlidingWindowRateLimiter, SpamFilterHook,
 };
 
 /// Async Tokio SMTP server with connection limiting, virtual routing, rate limiting,
-/// and graceful connection draining on shutdown.
+/// SMTP smuggling protection, Prometheus metrics, and graceful connection draining on shutdown.
 pub struct SmtpServer {
     config: ServerConfig,
     tls_acceptor: Option<TlsAcceptor>,
@@ -30,6 +30,8 @@ pub struct SmtpServer {
     spam_filter: Arc<dyn SpamFilterHook>,
     rate_limiter: Option<Arc<SlidingWindowRateLimiter>>,
     greylister: Option<Arc<Greylister>>,
+    connection_guard: Arc<ConnectionGuard>,
+    metrics: Arc<ServerMetrics>,
     pregreet_delay: Duration,
     enforce_sender_login_match: bool,
     sink: Arc<dyn MailSink>,
@@ -47,6 +49,10 @@ impl std::fmt::Debug for SmtpServer {
 
 impl SmtpServer {
     pub fn new(config: ServerConfig, sink: Arc<dyn MailSink>) -> Self {
+        let guard_cfg = ConnectionGuardConfig {
+            max_connections_per_ip: config.limits.max_connections_per_ip.max(1),
+            ..ConnectionGuardConfig::default()
+        };
         Self {
             config,
             tls_acceptor: None,
@@ -55,6 +61,8 @@ impl SmtpServer {
             spam_filter: Arc::new(NoopSpamFilter),
             rate_limiter: None,
             greylister: None,
+            connection_guard: Arc::new(ConnectionGuard::new(guard_cfg)),
+            metrics: Arc::new(ServerMetrics::new()),
             pregreet_delay: Duration::ZERO,
             enforce_sender_login_match: false,
             sink,
@@ -92,6 +100,29 @@ impl SmtpServer {
         self
     }
 
+    /// Configure a custom per-IP connection concurrency/rate limiter and AUTH tarpit guard.
+    pub fn with_connection_guard(mut self, guard: Arc<ConnectionGuard>) -> Self {
+        self.connection_guard = guard;
+        self
+    }
+
+    /// Attach a shared `ServerMetrics` registry for `/metrics` and `/healthz` observability.
+    pub fn with_metrics(mut self, metrics: Arc<ServerMetrics>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// Access the server's shared `ServerMetrics` handle.
+    pub fn metrics(&self) -> Arc<ServerMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// Override the bare-newline (SMTP smuggling protection) policy.
+    pub fn with_bare_newline_policy(mut self, policy: BareNewlinePolicy) -> Self {
+        self.config.bare_newline_policy = policy;
+        self
+    }
+
     /// Enable Postscreen-style pre-greeting talker detection with the given banner delay.
     pub fn with_pregreet_delay(mut self, delay: Duration) -> Self {
         self.pregreet_delay = delay;
@@ -111,8 +142,7 @@ impl SmtpServer {
         Ok((listener, local_addr))
     }
 
-    /// Serve incoming SMTP connections on `listener` until `shutdown` signals `true`,
-    /// then gracefully drain active sessions.
+    /// Run the accept loop on `listener` until `shutdown` becomes `true`, then drain active sessions.
     pub async fn serve(
         self: Arc<Self>,
         listener: TcpListener,
@@ -120,22 +150,16 @@ impl SmtpServer {
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), ServerError> {
         let local_addr = listener.local_addr()?;
-        let require_tls_for_auth = listener_cfg.require_tls_for_auth.unwrap_or_else(|| {
-            listener_cfg.mode != ListenerMode::Plain && self.tls_acceptor.is_some()
-        });
+        if listener_cfg.mode == ListenerMode::ImplicitTls && self.tls_acceptor.is_none() {
+            return Err(ServerError::Config(
+                "implicit TLS listener requires TLS configuration".to_string(),
+            ));
+        }
 
-        info!(
-            %local_addr,
-            mode = ?listener_cfg.mode,
-            require_auth = listener_cfg.require_auth,
-            require_tls_for_auth,
-            "mxwire SMTP listener started"
-        );
-
-        let global_sem = Arc::new(Semaphore::new(self.config.limits.max_connections));
-        let ip_conn_counts: Arc<Mutex<HashMap<IpAddr, usize>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let max_per_ip = self.config.limits.max_connections_per_ip;
+        let require_tls_for_auth = listener_cfg.require_tls_for_auth.unwrap_or(matches!(
+            listener_cfg.mode,
+            ListenerMode::StartTls | ListenerMode::ImplicitTls
+        ));
 
         let deps = Arc::new(SessionDeps {
             server_config: self.config.clone(),
@@ -148,42 +172,54 @@ impl SmtpServer {
             spam_filter: Arc::clone(&self.spam_filter),
             rate_limiter: self.rate_limiter.clone(),
             greylister: self.greylister.clone(),
+            connection_guard: Arc::clone(&self.connection_guard),
+            metrics: Arc::clone(&self.metrics),
             pregreet_delay: self.pregreet_delay,
             enforce_sender_login_match: self.enforce_sender_login_match,
             sink: Arc::clone(&self.sink),
         });
 
-        let mut active_tasks: JoinSet<()> = JoinSet::new();
+        let max_conns = self.config.limits.max_connections.max(1);
+        let global_sem = Arc::new(Semaphore::new(max_conns));
+        let mut active_tasks = JoinSet::new();
+
+        info!(
+            %local_addr,
+            mode = ?listener_cfg.mode,
+            require_auth = listener_cfg.require_auth,
+            require_tls_for_auth,
+            bare_newline_policy = ?self.config.bare_newline_policy,
+            "mxwire SMTP listener started"
+        );
 
         loop {
-            // Reap finished session tasks without blocking
             while active_tasks.try_join_next().is_some() {}
 
             tokio::select! {
-                accepted = listener.accept() => {
-                    let (mut stream, peer_addr) = match accepted {
+                accept_res = listener.accept() => {
+                    let (mut stream, peer_addr) = match accept_res {
                         Ok(pair) => pair,
                         Err(e) => {
-                            warn!(error = %e, "failed to accept TCP connection");
+                            warn!(error = %e, "TCP accept error");
                             continue;
                         }
                     };
                     let peer_ip = peer_addr.ip();
 
+                    // Global connection cap
                     let Ok(permit) = Arc::clone(&global_sem).try_acquire_owned() else {
                         let reply = SmtpReply::temp_fail(
                             EnhancedStatusCode(4, 3, 2),
-                            "Too many concurrent connections",
+                            "Server busy: connection limit reached",
                         );
                         let _ = timeout(Duration::from_secs(5), stream.write_all(reply.to_wire().as_bytes())).await;
                         continue;
                     };
 
-                    {
-                        let mut counts = ip_conn_counts.lock().await;
-                        let entry = counts.entry(peer_ip).or_insert(0);
-                        if *entry >= max_per_ip {
-                            drop(counts);
+                    // Per-IP concurrency & connect-rate guard (RAII permit)
+                    let ip_permit = match self.connection_guard.try_acquire(peer_ip) {
+                        Ok(p) => p,
+                        Err(ConnectionRejectReason::MaxConcurrencyExceeded) => {
                             let reply = SmtpReply::temp_fail(
                                 EnhancedStatusCode(4, 3, 2),
                                 "Too many connections from your IP",
@@ -191,22 +227,22 @@ impl SmtpServer {
                             let _ = timeout(Duration::from_secs(5), stream.write_all(reply.to_wire().as_bytes())).await;
                             continue;
                         }
-                        *entry += 1;
-                    }
+                        Err(ConnectionRejectReason::ConnectRateExceeded) => {
+                            let reply = SmtpReply::temp_fail(
+                                EnhancedStatusCode(4, 7, 1),
+                                "Connection rate limit exceeded for your IP",
+                            );
+                            let _ = timeout(Duration::from_secs(5), stream.write_all(reply.to_wire().as_bytes())).await;
+                            continue;
+                        }
+                    };
 
                     let deps = Arc::clone(&deps);
-                    let ip_counts_clone = Arc::clone(&ip_conn_counts);
                     let session_shutdown = shutdown.clone();
                     active_tasks.spawn(async move {
-                        let _permit = permit;
+                        let _global_permit = permit;
+                        let _ip_permit = ip_permit;
                         handle_connection(stream, peer_ip, deps, session_shutdown).await;
-                        let mut counts = ip_counts_clone.lock().await;
-                        if let Some(c) = counts.get_mut(&peer_ip) {
-                            *c = c.saturating_sub(1);
-                            if *c == 0 {
-                                counts.remove(&peer_ip);
-                            }
-                        }
                     });
                 }
                 _ = shutdown.changed() => {

@@ -5,7 +5,9 @@
 mod config;
 mod error;
 mod greylist;
+mod guard;
 mod hooks;
+mod metrics;
 mod milter;
 mod ratelimit;
 mod routing;
@@ -13,14 +15,21 @@ mod server;
 mod session;
 mod srs;
 
-pub use config::{ConnectionLimits, ListenerConfig, ListenerMode, RateLimitConfig, ServerConfig};
+pub use config::{
+    BareNewlinePolicy, ConnectionLimits, ListenerConfig, ListenerMode, RateLimitConfig,
+    ServerConfig,
+};
 pub use error::ServerError;
 pub use greylist::{GreylistConfig, GreylistVerdict, Greylister};
+pub use guard::{
+    ConnectionGuard, ConnectionGuardConfig, ConnectionRejectReason, IpConnectionPermit,
+};
 pub use hooks::{
     AuthBackendAdapter, Authenticator, EnvelopeContext, MailSink, MessageFilter,
     MessageFilterVerdict, MxShieldHttpFilter, NoopSpamFilter, QueueMailSink,
     RejectAllAuthenticator, SpamFilterHook, SpamVerdict,
 };
+pub use metrics::{MetricsSnapshot, ObservabilityServer, ServerMetrics};
 pub use milter::{
     MilterClient, MILTER_VERSION, SMFIF_ADDHDRS, SMFIF_ADDRCPT, SMFIF_CHGBODY, SMFIF_CHGHDRS,
     SMFIF_DELRCPT, SMFIF_QUARANTINE,

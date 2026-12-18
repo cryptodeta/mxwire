@@ -15,6 +15,23 @@ pub enum ListenerMode {
     ImplicitTls,
 }
 
+/// Policy for bare LF (`\n` without `\r`) or bare CR (`\r` without `\n`) on the wire.
+///
+/// Modeled after Postfix `smtpd_forbid_bare_newline` to prevent SMTP smuggling
+/// attacks (CVE-2023-51764).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BareNewlinePolicy {
+    /// Reject bare LF/CR with `550 5.5.0 Bare LF/CR not allowed (SMTP smuggling protection)`
+    /// and immediately close the connection (default).
+    #[default]
+    Reject,
+    /// Normalize bare LF/CR to canonical CRLF (`\r\n`).
+    Normalize,
+    /// Permit bare LF/CR without modification (legacy interoperability only).
+    Allow,
+}
+
 /// Configuration for a single bound SMTP listener socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListenerConfig {
@@ -79,6 +96,7 @@ pub struct ServerConfig {
     pub max_message_size: u64,
     pub max_recipients: usize,
     pub limits: ConnectionLimits,
+    pub bare_newline_policy: BareNewlinePolicy,
 }
 
 impl Default for ServerConfig {
@@ -88,6 +106,7 @@ impl Default for ServerConfig {
             max_message_size: 25 * 1024 * 1024,
             max_recipients: 100,
             limits: ConnectionLimits::default(),
+            bare_newline_policy: BareNewlinePolicy::Reject,
         }
     }
 }

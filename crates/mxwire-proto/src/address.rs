@@ -1,10 +1,12 @@
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
 use crate::ProtoError;
 
-/// Parsed RFC 5321 mailbox (`local-part@domain`).
+/// Parsed RFC 5321 mailbox (`local-part@domain`), supporting quoted local-parts
+/// and IPv4/IPv6 domain literals (`[192.0.2.1]`, `[IPv6:2001:db8::1]`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Mailbox {
     pub local_part: String,
@@ -39,18 +41,88 @@ impl Mailbox {
             ));
         }
 
-        if domain.contains(char::is_whitespace) || domain.starts_with('.') || domain.ends_with('.')
-        {
-            return Err(ProtoError::InvalidAddress(format!(
-                "malformed domain '{domain}'"
-            )));
-        }
+        validate_local_part(local)?;
+        let normalized_domain = validate_and_normalize_domain(domain)?;
 
         Ok(Self {
             local_part: local.to_string(),
-            domain: domain.to_ascii_lowercase(),
+            domain: normalized_domain,
         })
     }
+}
+
+fn validate_local_part(local: &str) -> Result<(), ProtoError> {
+    if let Some(rest) = local.strip_prefix('"') {
+        let Some(inner) = rest.strip_suffix('"') else {
+            return Err(ProtoError::InvalidAddress(format!(
+                "unterminated quoted local-part '{local}'"
+            )));
+        };
+        let mut escaped = false;
+        for ch in inner.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return Err(ProtoError::InvalidAddress(format!(
+                    "unescaped quote in local-part '{local}'"
+                )));
+            }
+        }
+        if escaped {
+            return Err(ProtoError::InvalidAddress(format!(
+                "trailing escape in quoted local-part '{local}'"
+            )));
+        }
+        return Ok(());
+    }
+
+    if local.contains(char::is_whitespace) || local.contains('"') {
+        return Err(ProtoError::InvalidAddress(format!(
+            "invalid characters in unquoted local-part '{local}'"
+        )));
+    }
+
+    Ok(())
+}
+
+fn validate_and_normalize_domain(domain: &str) -> Result<String, ProtoError> {
+    if domain.starts_with('[') || domain.ends_with(']') {
+        let Some(inner) = domain.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return Err(ProtoError::InvalidAddress(format!(
+                "malformed domain literal '{domain}'"
+            )));
+        };
+        if inner
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("IPv6:"))
+        {
+            let addr_str = &inner[5..];
+            let parsed = addr_str.parse::<Ipv6Addr>().map_err(|_| {
+                ProtoError::InvalidAddress(format!("invalid IPv6 domain literal '{domain}'"))
+            })?;
+            return Ok(format!("[IPv6:{parsed}]"));
+        }
+        let parsed = inner.parse::<Ipv4Addr>().map_err(|_| {
+            ProtoError::InvalidAddress(format!("invalid IPv4 domain literal '{domain}'"))
+        })?;
+        return Ok(format!("[{parsed}]"));
+    }
+
+    if domain.contains(char::is_whitespace)
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+    {
+        return Err(ProtoError::InvalidAddress(format!(
+            "malformed domain '{domain}'"
+        )));
+    }
+
+    Ok(domain.to_ascii_lowercase())
 }
 
 impl fmt::Display for Mailbox {

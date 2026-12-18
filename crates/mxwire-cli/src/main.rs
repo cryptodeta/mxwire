@@ -20,8 +20,8 @@ use mxwire_queue::{
     QueuedMessage,
 };
 use mxwire_server::{
-    AuthBackendAdapter, MxShieldHttpFilter, QueueMailSink, SlidingWindowRateLimiter, SmtpServer,
-    VirtualRouter,
+    AuthBackendAdapter, MxShieldHttpFilter, ObservabilityServer, QueueMailSink,
+    SlidingWindowRateLimiter, SmtpServer, VirtualRouter,
 };
 use mxwire_tls::{
     build_server_config_from_files, HickoryTlsPolicyResolver, MtaStsCache, MtaStsPolicy,
@@ -403,6 +403,42 @@ async fn run_serve(config_path: PathBuf) -> Result<()> {
         handles.push(tokio::spawn(async move {
             if let Err(e) = srv.serve(listener, lcfg, rx).await {
                 error!(error = %e, "SMTP listener exited with error");
+            }
+        }));
+    }
+
+    if let Some(obs_cfg) = &cfg.observability {
+        let (obs_listener, obs_addr) = ObservabilityServer::bind(obs_cfg.bind)
+            .await
+            .with_context(|| format!("failed to bind observability listener {}", obs_cfg.bind))?;
+        info!(%obs_addr, "bound observability HTTP listener (/healthz, /metrics)");
+        let obs_srv = ObservabilityServer::new(cfg.server.hostname.clone(), server.metrics());
+        let obs_rx = shutdown_rx.clone();
+        handles.push(tokio::spawn(async move {
+            if let Err(e) = obs_srv.serve(obs_listener, obs_rx).await {
+                error!(error = %e, "observability server exited with error");
+            }
+        }));
+
+        let metrics_q = server.metrics();
+        let store_q = Arc::clone(&queue_store);
+        let mut q_rx = shutdown_rx.clone();
+        handles.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        if let Ok(stats) = store_q.stats().await {
+                            let pending = stats.active.saturating_add(stats.deferred).saturating_add(stats.in_flight);
+                            metrics_q.set_queue_depth(pending as u64);
+                        }
+                    }
+                    _ = q_rx.changed() => {
+                        if *q_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
             }
         }));
     }

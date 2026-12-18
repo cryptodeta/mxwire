@@ -7,9 +7,9 @@ use base64::Engine;
 use chrono::Utc;
 use mxwire_auth::{generate_cram_md5_challenge, parse_xoauth2_payload};
 use mxwire_proto::{
-    dot_unstuff_line, is_data_terminator, normalize_message_headers, AuthMechanism,
-    EnhancedStatusCode, ForwardPath, MailTransaction, SessionConfig, SmtpCommand, SmtpReply,
-    SmtpStateMachine, TransitionAction,
+    dot_unstuff_line, has_bare_newline, is_data_terminator, normalize_line_endings,
+    normalize_message_headers, AuthMechanism, EnhancedStatusCode, ForwardPath, MailTransaction,
+    SessionConfig, SmtpCommand, SmtpReply, SmtpStateMachine, TransitionAction,
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -20,10 +20,12 @@ use tracing::{debug, info_span, warn, Instrument};
 use uuid::Uuid;
 
 use crate::{
-    Authenticator, EnvelopeContext, GreylistVerdict, Greylister, ListenerMode, MailSink,
-    RecipientValidator, RecipientVerdict, ServerConfig, SlidingWindowRateLimiter, SpamFilterHook,
-    SpamVerdict,
+    Authenticator, BareNewlinePolicy, ConnectionGuard, EnvelopeContext, GreylistVerdict,
+    Greylister, ListenerMode, MailSink, RecipientValidator, RecipientVerdict, ServerConfig,
+    ServerMetrics, SlidingWindowRateLimiter, SpamFilterHook, SpamVerdict,
 };
+
+const SMUGGLING_REJECT_MSG: &str = "Bare LF/CR not allowed (SMTP smuggling protection)";
 
 pub struct SessionDeps {
     pub server_config: ServerConfig,
@@ -36,9 +38,28 @@ pub struct SessionDeps {
     pub spam_filter: Arc<dyn SpamFilterHook>,
     pub rate_limiter: Option<Arc<SlidingWindowRateLimiter>>,
     pub greylister: Option<Arc<Greylister>>,
+    pub connection_guard: Arc<ConnectionGuard>,
+    pub metrics: Arc<ServerMetrics>,
     pub pregreet_delay: Duration,
     pub enforce_sender_login_match: bool,
     pub sink: Arc<dyn MailSink>,
+}
+
+struct ActiveConnMetricGuard {
+    metrics: Arc<ServerMetrics>,
+}
+
+impl ActiveConnMetricGuard {
+    fn new(metrics: Arc<ServerMetrics>) -> Self {
+        metrics.on_connection_open();
+        Self { metrics }
+    }
+}
+
+impl Drop for ActiveConnMetricGuard {
+    fn drop(&mut self) {
+        self.metrics.on_connection_close();
+    }
 }
 
 /// Drive a single incoming TCP connection through the SMTP state machine with structured tracing.
@@ -48,6 +69,7 @@ pub async fn handle_connection(
     deps: Arc<SessionDeps>,
     shutdown: watch::Receiver<bool>,
 ) {
+    let _conn_guard = ActiveConnMetricGuard::new(Arc::clone(&deps.metrics));
     let session_id = Uuid::new_v4();
     let span = info_span!("smtp_session", %session_id, %peer_ip, mode = ?deps.mode);
     handle_connection_inner(stream, peer_ip, deps, shutdown)
@@ -90,6 +112,7 @@ async fn handle_connection_inner(
         };
         match timeout(cmd_timeout, acceptor.accept(stream)).await {
             Ok(Ok(tls_stream)) => {
+                deps.metrics.inc_tls_handshake_ok();
                 let mut reader = BufReader::new(tls_stream);
                 if write_reply(reader.get_mut(), &sm.greeting(), cmd_timeout)
                     .await
@@ -100,9 +123,11 @@ async fn handle_connection_inner(
                 let _ = run_session_loop(&mut reader, peer_ip, &mut sm, &deps, &mut shutdown).await;
             }
             Ok(Err(e)) => {
+                deps.metrics.inc_tls_handshake_failed();
                 debug!(error = %e, "implicit TLS handshake failed");
             }
             Err(_) => {
+                deps.metrics.inc_tls_handshake_failed();
                 debug!("implicit TLS handshake timed out");
             }
         }
@@ -146,6 +171,7 @@ async fn handle_connection_inner(
             let tcp = reader.into_inner();
             match timeout(cmd_timeout, acceptor.accept(tcp)).await {
                 Ok(Ok(tls_stream)) => {
+                    deps.metrics.inc_tls_handshake_ok();
                     sm.on_tls_established();
                     let mut tls_reader = BufReader::new(tls_stream);
                     let _ =
@@ -153,9 +179,11 @@ async fn handle_connection_inner(
                             .await;
                 }
                 Ok(Err(e)) => {
+                    deps.metrics.inc_tls_handshake_failed();
                     debug!(error = %e, "STARTTLS handshake failed");
                 }
                 Err(_) => {
+                    deps.metrics.inc_tls_handshake_failed();
                     debug!("STARTTLS handshake timed out");
                 }
             }
@@ -183,6 +211,7 @@ where
     let max_line = deps.server_config.limits.max_line_len;
     let mut resolved_recipients: Vec<String> = Vec::new();
     let mut bdat_buf: Vec<u8> = Vec::new();
+    let mut session_auth_failures: u32 = 0;
 
     loop {
         if *shutdown.borrow() {
@@ -195,7 +224,7 @@ where
             return LoopExit::Done;
         }
 
-        let raw_line = match read_bounded_line(reader, max_line, cmd_timeout).await {
+        let mut raw_line = match read_bounded_line(reader, max_line, cmd_timeout).await {
             Ok(Some(buf)) => buf,
             Ok(None) => return LoopExit::Done,
             Err(ReadLineError::TooLong) => {
@@ -232,6 +261,31 @@ where
                 return LoopExit::Done;
             }
         };
+
+        // CVE-2023-51764 SMTP smuggling protection in command phase
+        if has_bare_newline(&raw_line) {
+            match deps.server_config.bare_newline_policy {
+                BareNewlinePolicy::Reject => {
+                    deps.metrics.inc_smuggling_rejections();
+                    deps.metrics.inc_messages_rejected();
+                    let _ = write_reply(
+                        reader.get_mut(),
+                        &SmtpReply::perm_fail(
+                            550,
+                            EnhancedStatusCode(5, 5, 0),
+                            SMUGGLING_REJECT_MSG,
+                        ),
+                        cmd_timeout,
+                    )
+                    .await;
+                    return LoopExit::Done;
+                }
+                BareNewlinePolicy::Normalize => {
+                    raw_line = normalize_line_endings(&raw_line);
+                }
+                BareNewlinePolicy::Allow => {}
+            }
+        }
 
         let line = String::from_utf8_lossy(&raw_line);
         let cmd = match SmtpCommand::parse(&line) {
@@ -343,6 +397,7 @@ where
                                 if let GreylistVerdict::Defer(reason) =
                                     gl.check(peer_ip, &ctx.reverse_path, &rcpt_str).await
                                 {
+                                    deps.metrics.inc_messages_deferred();
                                     if write_reply(
                                         reader.get_mut(),
                                         &SmtpReply::temp_fail(EnhancedStatusCode(4, 7, 1), reason),
@@ -373,6 +428,7 @@ where
                         continue;
                     }
                     Ok(RecipientVerdict::TempFail { reason }) => {
+                        deps.metrics.inc_messages_deferred();
                         if write_reply(
                             reader.get_mut(),
                             &SmtpReply::temp_fail(EnhancedStatusCode(4, 3, 0), reason),
@@ -387,6 +443,7 @@ where
                     }
                     Err(e) => {
                         warn!(error = %e, "recipient validator error");
+                        deps.metrics.inc_messages_deferred();
                         if write_reply(
                             reader.get_mut(),
                             &SmtpReply::temp_fail(
@@ -430,10 +487,12 @@ where
             } => {
                 if handle_auth(
                     reader,
+                    peer_ip,
                     sm,
                     deps,
                     mechanism,
                     initial_response,
+                    &mut session_auth_failures,
                     max_line,
                     cmd_timeout,
                 )
@@ -491,12 +550,15 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_auth<S>(
     reader: &mut BufReader<S>,
+    peer_ip: IpAddr,
     sm: &mut SmtpStateMachine,
     deps: &SessionDeps,
     mechanism: AuthMechanism,
     initial_response: Option<String>,
+    session_auth_failures: &mut u32,
     max_line: usize,
     cmd_timeout: Duration,
 ) -> std::io::Result<()>
@@ -517,9 +579,26 @@ where
                 read_trimmed_line(reader, max_line, cmd_timeout).await?
             };
             let Some((username, password)) = decode_sasl_plain(&b64) else {
-                return write_invalid_sasl(reader.get_mut(), cmd_timeout).await;
+                return handle_invalid_sasl(
+                    reader.get_mut(),
+                    peer_ip,
+                    deps,
+                    session_auth_failures,
+                    cmd_timeout,
+                )
+                .await;
             };
-            finish_password_auth(reader.get_mut(), sm, deps, username, &password, cmd_timeout).await
+            finish_password_auth(
+                reader.get_mut(),
+                peer_ip,
+                sm,
+                deps,
+                username,
+                &password,
+                session_auth_failures,
+                cmd_timeout,
+            )
+            .await
         }
         AuthMechanism::Login => {
             let user_b64 = if let Some(resp) = initial_response {
@@ -541,9 +620,26 @@ where
             .await?;
             let pass_b64 = read_trimmed_line(reader, max_line, cmd_timeout).await?;
             let Some((username, password)) = decode_sasl_login(&user_b64, &pass_b64) else {
-                return write_invalid_sasl(reader.get_mut(), cmd_timeout).await;
+                return handle_invalid_sasl(
+                    reader.get_mut(),
+                    peer_ip,
+                    deps,
+                    session_auth_failures,
+                    cmd_timeout,
+                )
+                .await;
             };
-            finish_password_auth(reader.get_mut(), sm, deps, username, &password, cmd_timeout).await
+            finish_password_auth(
+                reader.get_mut(),
+                peer_ip,
+                sm,
+                deps,
+                username,
+                &password,
+                session_auth_failures,
+                cmd_timeout,
+            )
+            .await
         }
         AuthMechanism::CramMd5 => {
             let challenge = generate_cram_md5_challenge(&deps.server_config.hostname);
@@ -556,7 +652,14 @@ where
             .await?;
             let resp_b64 = read_trimmed_line(reader, max_line, cmd_timeout).await?;
             let Some((username, digest_hex)) = decode_cram_md5_response(&resp_b64) else {
-                return write_invalid_sasl(reader.get_mut(), cmd_timeout).await;
+                return handle_invalid_sasl(
+                    reader.get_mut(),
+                    peer_ip,
+                    deps,
+                    session_auth_failures,
+                    cmd_timeout,
+                )
+                .await;
             };
             match deps
                 .authenticator
@@ -564,10 +667,21 @@ where
                 .await
             {
                 Ok(true) => {
+                    deps.metrics.inc_auth_successes();
+                    deps.connection_guard.record_auth_success(peer_ip);
                     sm.on_auth_succeeded(username);
                     write_reply(reader.get_mut(), &SmtpReply::auth_ok(), cmd_timeout).await
                 }
-                Ok(false) => write_auth_failed(reader.get_mut(), cmd_timeout).await,
+                Ok(false) => {
+                    handle_auth_failure(
+                        reader.get_mut(),
+                        peer_ip,
+                        deps,
+                        session_auth_failures,
+                        cmd_timeout,
+                    )
+                    .await
+                }
                 Err(_) => write_auth_temp_fail(reader.get_mut(), cmd_timeout).await,
             }
         }
@@ -584,13 +698,34 @@ where
                 read_trimmed_line(reader, max_line, cmd_timeout).await?
             };
             let Some(decoded_bytes) = B64.decode(b64.trim()).ok() else {
-                return write_invalid_sasl(reader.get_mut(), cmd_timeout).await;
+                return handle_invalid_sasl(
+                    reader.get_mut(),
+                    peer_ip,
+                    deps,
+                    session_auth_failures,
+                    cmd_timeout,
+                )
+                .await;
             };
             let Ok(decoded) = String::from_utf8(decoded_bytes) else {
-                return write_invalid_sasl(reader.get_mut(), cmd_timeout).await;
+                return handle_invalid_sasl(
+                    reader.get_mut(),
+                    peer_ip,
+                    deps,
+                    session_auth_failures,
+                    cmd_timeout,
+                )
+                .await;
             };
             let Some((username, bearer_token)) = parse_xoauth2_payload(&decoded) else {
-                return write_invalid_sasl(reader.get_mut(), cmd_timeout).await;
+                return handle_invalid_sasl(
+                    reader.get_mut(),
+                    peer_ip,
+                    deps,
+                    session_auth_failures,
+                    cmd_timeout,
+                )
+                .await;
             };
             match deps
                 .authenticator
@@ -598,6 +733,8 @@ where
                 .await
             {
                 Ok(true) => {
+                    deps.metrics.inc_auth_successes();
+                    deps.connection_guard.record_auth_success(peer_ip);
                     sm.on_auth_succeeded(username);
                     write_reply(reader.get_mut(), &SmtpReply::auth_ok(), cmd_timeout).await
                 }
@@ -612,7 +749,14 @@ where
                     )
                     .await?;
                     let _ = read_trimmed_line(reader, max_line, cmd_timeout).await;
-                    write_auth_failed(reader.get_mut(), cmd_timeout).await
+                    handle_auth_failure(
+                        reader.get_mut(),
+                        peer_ip,
+                        deps,
+                        session_auth_failures,
+                        cmd_timeout,
+                    )
+                    .await
                 }
                 Err(_) => write_auth_temp_fail(reader.get_mut(), cmd_timeout).await,
             }
@@ -620,28 +764,44 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_password_auth<W: AsyncWrite + Unpin>(
     writer: &mut W,
+    peer_ip: IpAddr,
     sm: &mut SmtpStateMachine,
     deps: &SessionDeps,
     username: String,
     password: &str,
+    session_auth_failures: &mut u32,
     cmd_timeout: Duration,
 ) -> std::io::Result<()> {
     match deps.authenticator.authenticate(&username, password).await {
         Ok(true) => {
+            deps.metrics.inc_auth_successes();
+            deps.connection_guard.record_auth_success(peer_ip);
             sm.on_auth_succeeded(username);
             write_reply(writer, &SmtpReply::auth_ok(), cmd_timeout).await
         }
-        Ok(false) => write_auth_failed(writer, cmd_timeout).await,
+        Ok(false) => {
+            handle_auth_failure(writer, peer_ip, deps, session_auth_failures, cmd_timeout).await
+        }
         Err(_) => write_auth_temp_fail(writer, cmd_timeout).await,
     }
 }
 
-async fn write_invalid_sasl<W: AsyncWrite + Unpin>(
+async fn handle_invalid_sasl<W: AsyncWrite + Unpin>(
     writer: &mut W,
+    peer_ip: IpAddr,
+    deps: &SessionDeps,
+    session_auth_failures: &mut u32,
     cmd_timeout: Duration,
 ) -> std::io::Result<()> {
+    deps.metrics.inc_auth_failures();
+    *session_auth_failures = session_auth_failures.saturating_add(1);
+    let (_count, delay) = deps.connection_guard.record_auth_failure(peer_ip);
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     write_reply(
         writer,
         &SmtpReply::perm_fail(
@@ -651,13 +811,38 @@ async fn write_invalid_sasl<W: AsyncWrite + Unpin>(
         ),
         cmd_timeout,
     )
-    .await
+    .await?;
+    if *session_auth_failures >= deps.connection_guard.config().max_auth_failures_per_session {
+        let _ = write_reply(
+            writer,
+            &SmtpReply::temp_fail(
+                EnhancedStatusCode(4, 7, 0),
+                "Too many authentication failures",
+            ),
+            cmd_timeout,
+        )
+        .await;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "too many authentication failures",
+        ));
+    }
+    Ok(())
 }
 
-async fn write_auth_failed<W: AsyncWrite + Unpin>(
+async fn handle_auth_failure<W: AsyncWrite + Unpin>(
     writer: &mut W,
+    peer_ip: IpAddr,
+    deps: &SessionDeps,
+    session_auth_failures: &mut u32,
     cmd_timeout: Duration,
 ) -> std::io::Result<()> {
+    deps.metrics.inc_auth_failures();
+    *session_auth_failures = session_auth_failures.saturating_add(1);
+    let (_count, delay) = deps.connection_guard.record_auth_failure(peer_ip);
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     write_reply(
         writer,
         &SmtpReply::perm_fail(
@@ -667,7 +852,23 @@ async fn write_auth_failed<W: AsyncWrite + Unpin>(
         ),
         cmd_timeout,
     )
-    .await
+    .await?;
+    if *session_auth_failures >= deps.connection_guard.config().max_auth_failures_per_session {
+        let _ = write_reply(
+            writer,
+            &SmtpReply::temp_fail(
+                EnhancedStatusCode(4, 7, 0),
+                "Too many authentication failures",
+            ),
+            cmd_timeout,
+        )
+        .await;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "too many authentication failures",
+        ));
+    }
+    Ok(())
 }
 
 async fn write_auth_temp_fail<W: AsyncWrite + Unpin>(
@@ -702,7 +903,7 @@ where
     let mut oversized = false;
 
     loop {
-        let line_buf = match read_bounded_line(reader, max_line, cmd_timeout).await {
+        let mut line_buf = match read_bounded_line(reader, max_line, cmd_timeout).await {
             Ok(Some(buf)) => buf,
             Ok(None) => {
                 return Err(std::io::Error::new(
@@ -715,6 +916,7 @@ where
                 continue;
             }
             Err(ReadLineError::Timeout) => {
+                deps.metrics.inc_messages_deferred();
                 return write_reply(
                     reader.get_mut(),
                     &SmtpReply::temp_fail(EnhancedStatusCode(4, 4, 2), "DATA timeout"),
@@ -724,6 +926,36 @@ where
             }
             Err(ReadLineError::Io(e)) => return Err(e),
         };
+
+        // CVE-2023-51764 SMTP smuggling protection in DATA phase
+        if has_bare_newline(&line_buf) {
+            match deps.server_config.bare_newline_policy {
+                BareNewlinePolicy::Reject => {
+                    deps.metrics.inc_smuggling_rejections();
+                    deps.metrics.inc_messages_rejected();
+                    let _ = sm.finish_data();
+                    resolved_recipients.clear();
+                    let _ = write_reply(
+                        reader.get_mut(),
+                        &SmtpReply::perm_fail(
+                            550,
+                            EnhancedStatusCode(5, 5, 0),
+                            SMUGGLING_REJECT_MSG,
+                        ),
+                        cmd_timeout,
+                    )
+                    .await;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        SMUGGLING_REJECT_MSG,
+                    ));
+                }
+                BareNewlinePolicy::Normalize => {
+                    line_buf = normalize_line_endings(&line_buf);
+                }
+                BareNewlinePolicy::Allow => {}
+            }
+        }
 
         if is_data_terminator(&line_buf) {
             break;
@@ -748,6 +980,7 @@ where
     };
 
     if oversized {
+        deps.metrics.inc_messages_rejected();
         resolved_recipients.clear();
         return write_reply(
             reader.get_mut(),
@@ -789,9 +1022,30 @@ async fn handle_bdat<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let max_size = usize::try_from(deps.server_config.max_message_size).unwrap_or(usize::MAX);
     let chunk_len = usize::try_from(size).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "BDAT chunk size overflow")
     })?;
+    if bdat_buf.len().saturating_add(chunk_len) > max_size {
+        deps.metrics.inc_messages_rejected();
+        let _ = sm.finish_data();
+        resolved_recipients.clear();
+        bdat_buf.clear();
+        let _ = write_reply(
+            reader.get_mut(),
+            &SmtpReply::perm_fail(
+                552,
+                EnhancedStatusCode(5, 3, 4),
+                "Message size exceeds fixed maximum message size",
+            ),
+            cmd_timeout,
+        )
+        .await;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "BDAT chunk exceeds max_message_size",
+        ));
+    }
     if chunk_len > 0 {
         let mut chunk = vec![0u8; chunk_len];
         timeout(cmd_timeout, reader.read_exact(&mut chunk))
@@ -855,6 +1109,7 @@ where
             .check_and_record(peer_ip, sm.authenticated_user())
             .await
         {
+            deps.metrics.inc_messages_deferred();
             resolved_recipients.clear();
             return write_reply(
                 reader.get_mut(),
@@ -906,6 +1161,7 @@ where
             body = prefixed;
         }
         Ok(SpamVerdict::Reject { code, reason }) => {
+            deps.metrics.inc_messages_rejected();
             return write_reply(
                 reader.get_mut(),
                 &SmtpReply::perm_fail(code, EnhancedStatusCode(5, 7, 1), reason),
@@ -914,6 +1170,7 @@ where
             .await;
         }
         Ok(SpamVerdict::TempFail { reason }) => {
+            deps.metrics.inc_messages_deferred();
             return write_reply(
                 reader.get_mut(),
                 &SmtpReply::temp_fail(EnhancedStatusCode(4, 7, 1), reason),
@@ -923,6 +1180,7 @@ where
         }
         Err(e) => {
             warn!(error = %e, "anti-spam hook error");
+            deps.metrics.inc_messages_deferred();
             return write_reply(
                 reader.get_mut(),
                 &SmtpReply::temp_fail(
@@ -951,6 +1209,7 @@ where
 
     match deps.sink.deliver(&ctx, final_body).await {
         Ok(queue_id) => {
+            deps.metrics.inc_messages_accepted();
             write_reply(
                 reader.get_mut(),
                 &SmtpReply::ok(format!("Queued as {queue_id}")),
@@ -960,6 +1219,7 @@ where
         }
         Err(e) => {
             warn!(error = %e, "mail sink delivery error");
+            deps.metrics.inc_messages_deferred();
             write_reply(
                 reader.get_mut(),
                 &SmtpReply::temp_fail(EnhancedStatusCode(4, 3, 0), "Temporary queue failure"),

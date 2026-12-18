@@ -7,6 +7,7 @@ max_connections_per_ip = 32
 session_timeout_secs = 300
 command_timeout_secs = 60
 max_line_len = 16384
+bare_newline_policy = "reject"
 
 [tls]
 cert_path = "/etc/mxwire/tls/fullchain.pem"
@@ -96,6 +97,9 @@ tls_level = "mta_sts"
 window_secs = 60
 max_messages_per_ip = 120
 max_messages_per_user = 60
+
+[observability]
+bind = "0.0.0.0:8081"
 
 [logging]
 level = "info"

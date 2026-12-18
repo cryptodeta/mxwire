@@ -6,7 +6,8 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use mxwire_queue::RetryPolicy;
 use mxwire_server::{
-    ConnectionLimits, ListenerConfig, ListenerMode, RateLimitConfig, ServerConfig,
+    BareNewlinePolicy, ConnectionLimits, ListenerConfig, ListenerMode, RateLimitConfig,
+    ServerConfig,
 };
 use mxwire_tls::TlsSecurityLevel;
 use serde::Deserialize;
@@ -32,6 +33,8 @@ pub struct MxwireConfig {
     #[serde(default)]
     pub rate_limit: Option<RateLimitSection>,
     #[serde(default)]
+    pub observability: Option<ObservabilitySection>,
+    #[serde(default)]
     pub logging: LoggingSection,
 }
 
@@ -46,6 +49,8 @@ pub struct ServerSection {
     pub command_timeout_secs: u64,
     #[serde(default = "default_max_line_len")]
     pub max_line_len: usize,
+    #[serde(default)]
+    pub bare_newline_policy: BareNewlinePolicy,
 }
 
 fn default_max_line_len() -> usize {
@@ -171,6 +176,12 @@ pub struct RateLimitSection {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct ObservabilitySection {
+    /// HTTP bind address for `/healthz` and `/metrics` (e.g. `0.0.0.0:8081`).
+    pub bind: SocketAddr,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct LoggingSection {
     pub level: String,
 }
@@ -242,6 +253,7 @@ impl MxwireConfig {
                 command_timeout: Duration::from_secs(self.server.command_timeout_secs),
                 max_line_len: self.server.max_line_len,
             },
+            bare_newline_policy: self.server.bare_newline_policy,
         }
     }
 

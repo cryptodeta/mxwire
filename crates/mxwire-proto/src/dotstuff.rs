@@ -1,5 +1,43 @@
 use std::fmt::Write;
 
+/// Detect bare LF (`\n` not preceded by `\r`) or bare CR (`\r` not followed by `\n`)
+/// per RFC 5321 §2.3.8 and CVE-2023-51764 (SMTP smuggling protection).
+pub fn has_bare_newline(line: &[u8]) -> bool {
+    for (i, &b) in line.iter().enumerate() {
+        if b == b'\n' && (i == 0 || line[i - 1] != b'\r') {
+            return true;
+        }
+        if b == b'\r' && (i + 1 >= line.len() || line[i + 1] != b'\n') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Normalize bare CR and bare LF occurrences into canonical CRLF (`\r\n`).
+pub fn normalize_line_endings(line: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(line.len() + 2);
+    let mut i = 0;
+    while i < line.len() {
+        if line[i] == b'\r' {
+            if i + 1 < line.len() && line[i + 1] == b'\n' {
+                out.extend_from_slice(b"\r\n");
+                i += 2;
+            } else {
+                out.extend_from_slice(b"\r\n");
+                i += 1;
+            }
+        } else if line[i] == b'\n' {
+            out.extend_from_slice(b"\r\n");
+            i += 1;
+        } else {
+            out.push(line[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// RFC 5321 §4.5.2 dot-stuffing for outbound SMTP `DATA` transmission.
 ///
 /// Ensures every line ends with `\r\n`, doubles any leading `.` on a line,
