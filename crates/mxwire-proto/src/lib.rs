@@ -10,7 +10,9 @@ mod state;
 
 pub use address::{ForwardPath, Mailbox, ReversePath};
 pub use command::{BodyType, DsnReturn, MailParams, RcptParams, SmtpCommand, MAX_COMMAND_LINE_LEN};
-pub use dotstuff::{dot_stuff, dot_unstuff_line, is_data_terminator};
+pub use dotstuff::{
+    dot_stuff, dot_unstuff_line, extract_headers, is_data_terminator, normalize_message_headers,
+};
 pub use error::ProtoError;
 pub use extension::{AuthMechanism, EsmtpExtension};
 pub use reply::{EnhancedStatusCode, SmtpReply};
@@ -172,5 +174,109 @@ mod tests {
         let tx = sm.finish_data().unwrap();
         assert_eq!(tx.forward_paths.len(), 1);
         assert_eq!(sm.state(), SessionState::Greeted);
+    }
+
+    #[test]
+    fn parse_bdat_and_xoauth2_and_chunking_fsm() {
+        assert_eq!(
+            SmtpCommand::parse("BDAT 100\r\n").unwrap(),
+            SmtpCommand::Bdat {
+                size: 100,
+                last: false
+            }
+        );
+        assert_eq!(
+            SmtpCommand::parse("BDAT 0 LAST\r\n").unwrap(),
+            SmtpCommand::Bdat {
+                size: 0,
+                last: true
+            }
+        );
+        assert!(SmtpCommand::parse("BDAT -5\r\n").is_err());
+        assert!(SmtpCommand::parse("BDAT 10 EXTRA\r\n").is_err());
+
+        let auth = SmtpCommand::parse("AUTH XOAUTH2 dXNlcj1hQGIuY29tAWF1dGg9QmVhcmVyIHRvawEB\r\n")
+            .unwrap();
+        assert!(matches!(
+            auth,
+            SmtpCommand::Auth {
+                mechanism: AuthMechanism::XOAuth2,
+                initial_response: Some(_)
+            }
+        ));
+
+        let cfg = SessionConfig {
+            hostname: "mx.example.com".to_string(),
+            max_message_size: 200,
+            ..SessionConfig::default()
+        };
+        let mut sm = SmtpStateMachine::new(cfg, false);
+        let ehlo = sm.handle_command(SmtpCommand::parse("EHLO c.test").unwrap());
+        assert!(
+            matches!(ehlo, TransitionAction::Reply(r) if r.lines.iter().any(|l| l == "CHUNKING"))
+        );
+
+        assert!(matches!(
+            sm.handle_command(SmtpCommand::parse("MAIL FROM:<a@b.com>").unwrap()),
+            TransitionAction::Reply(r) if r.code == 250
+        ));
+        assert!(matches!(
+            sm.handle_command(SmtpCommand::parse("RCPT TO:<c@d.com>").unwrap()),
+            TransitionAction::Reply(r) if r.code == 250
+        ));
+        assert_eq!(
+            sm.handle_command(SmtpCommand::Bdat {
+                size: 120,
+                last: false
+            }),
+            TransitionAction::ReceiveBdat {
+                size: 120,
+                last: false
+            }
+        );
+        // Mixing DATA after BDAT must fail with 503
+        assert!(matches!(
+            sm.handle_command(SmtpCommand::Data),
+            TransitionAction::Reply(r) if r.code == 503
+        ));
+        // Exceeding max_message_size across chunks must fail with 552
+        assert!(matches!(
+            sm.handle_command(SmtpCommand::Bdat { size: 100, last: true }),
+            TransitionAction::Reply(r) if r.code == 552
+        ));
+        // Within limit succeeds
+        assert_eq!(
+            sm.handle_command(SmtpCommand::Bdat {
+                size: 50,
+                last: true
+            }),
+            TransitionAction::ReceiveBdat {
+                size: 50,
+                last: true
+            }
+        );
+        let tx = sm.finish_data().unwrap();
+        assert_eq!(tx.forward_paths.len(), 1);
+        assert_eq!(sm.state(), SessionState::Greeted);
+    }
+
+    #[test]
+    fn normalize_headers_adds_missing_message_id_and_date() {
+        let raw = b"From: a@example.com\r\nTo: b@example.com\r\nSubject: Test\r\n\r\nBody";
+        let normalized = normalize_message_headers(
+            raw,
+            "mx.example.com",
+            "tok123",
+            "Fri, 18 Dec 2026 12:00:00 +0000",
+        );
+        let text = String::from_utf8(normalized).unwrap();
+        assert!(text.contains("Message-ID: <tok123@mx.example.com>\r\n"));
+        assert!(text.contains("Date: Fri, 18 Dec 2026 12:00:00 +0000\r\n"));
+        assert!(text.ends_with("\r\n\r\nBody"));
+
+        // Existing headers must not be duplicated
+        let already = b"Date: Mon, 01 Jan 2026 00:00:00 +0000\r\nMessage-ID: <keep@host>\r\n\r\nHi";
+        let untouched = normalize_message_headers(already, "mx.example.com", "new", "newdate");
+        assert_eq!(untouched, already);
     }
 }

@@ -2,13 +2,22 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::{EnqueueRequest, QueueError, QueueStats, QueuedMessage};
+use crate::{DsnMetadata, EnqueueRequest, QueueError, QueueStats, QueuedMessage};
 
 /// Pluggable durable queue storage backend (local filesystem WAL, PostgreSQL, etc.).
 #[async_trait]
 pub trait QueueStore: Send + Sync {
     /// Persist a new message atomically and return its queued metadata.
     async fn enqueue(&self, req: EnqueueRequest) -> Result<QueuedMessage, QueueError>;
+
+    /// Persist a new message with RFC 3461 DSN metadata.
+    async fn enqueue_with_dsn(
+        &self,
+        req: EnqueueRequest,
+        _dsn: Option<DsnMetadata>,
+    ) -> Result<QueuedMessage, QueueError> {
+        self.enqueue(req).await
+    }
 
     /// Fetch up to `limit` messages whose `status` is Active/Deferred and `next_attempt_at <= now`.
     async fn fetch_due(

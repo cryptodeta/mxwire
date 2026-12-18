@@ -10,8 +10,8 @@ mod spf;
 
 pub use auth_backend::{
     compute_cram_md5_digest, generate_cram_md5_challenge, hash_password_argon2id,
-    verify_cram_md5_response, verify_password_argon2id, AuthBackend, InMemoryAuthBackend,
-    PgAuthBackend, MAILBOX_AUTH_SCHEMA_SQL,
+    parse_xoauth2_payload, verify_cram_md5_response, verify_password_argon2id, AuthBackend,
+    InMemoryAuthBackend, PgAuthBackend, MAILBOX_AUTH_SCHEMA_SQL,
 };
 pub use dkim::{
     verify_dkim, Canonicalization, DkimKeyPair, DkimResult, DkimSigner, DkimSigningKey,
@@ -195,6 +195,33 @@ mod tests {
             .unwrap());
         assert!(!backend
             .verify_cram_md5("alice@example.com", &challenge, "0000")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn xoauth2_payload_parse_and_backend_verification() {
+        let payload = "user=alice@example.com\x01auth=Bearer secret-oauth-token\x01\x01";
+        let (user, tok) = parse_xoauth2_payload(payload).unwrap();
+        assert_eq!(user, "alice@example.com");
+        assert_eq!(tok, "secret-oauth-token");
+        assert!(parse_xoauth2_payload("user=alice@example.com\x01\x01").is_none());
+
+        let backend = InMemoryAuthBackend::new();
+        backend
+            .add_user("alice@example.com", "pw", false)
+            .await
+            .unwrap();
+        backend
+            .add_oauth_token("alice@example.com", "secret-oauth-token")
+            .await
+            .unwrap();
+        assert!(backend
+            .verify_xoauth2("alice@example.com", "secret-oauth-token")
+            .await
+            .unwrap());
+        assert!(!backend
+            .verify_xoauth2("alice@example.com", "wrong-token")
             .await
             .unwrap());
     }

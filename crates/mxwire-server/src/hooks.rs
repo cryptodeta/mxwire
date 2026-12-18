@@ -55,6 +55,21 @@ pub trait Authenticator: Send + Sync {
     ) -> Result<bool, ServerError> {
         Ok(false)
     }
+
+    /// Verify a SASL `XOAUTH2` bearer token for `username`.
+    async fn authenticate_xoauth2(
+        &self,
+        _username: &str,
+        _bearer_token: &str,
+    ) -> Result<bool, ServerError> {
+        Ok(false)
+    }
+
+    /// Check whether `auth_user` is authorized to send as `sender` (Postfix `smtpd_sender_login_maps`).
+    /// Defaults to case-insensitive exact match.
+    async fn owns_sender(&self, auth_user: &str, sender: &str) -> Result<bool, ServerError> {
+        Ok(auth_user.trim().eq_ignore_ascii_case(sender.trim()))
+    }
 }
 
 /// Adapter bridging any `mxwire_auth::AuthBackend` (e.g., `InMemoryAuthBackend` or `PgAuthBackend`)
@@ -87,6 +102,17 @@ impl<B: AuthBackend + 'static> Authenticator for AuthBackendAdapter<B> {
     ) -> Result<bool, ServerError> {
         self.backend
             .verify_cram_md5(username, challenge, response_hex)
+            .await
+            .map_err(|e| ServerError::Internal(e.to_string()))
+    }
+
+    async fn authenticate_xoauth2(
+        &self,
+        username: &str,
+        bearer_token: &str,
+    ) -> Result<bool, ServerError> {
+        self.backend
+            .verify_xoauth2(username, bearer_token)
             .await
             .map_err(|e| ServerError::Internal(e.to_string()))
     }

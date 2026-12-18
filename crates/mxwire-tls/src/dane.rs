@@ -278,3 +278,22 @@ fn from_hex_nibble(b: u8) -> Result<u8, TlsError> {
         ))),
     }
 }
+
+/// DNSSEC validation status of a TLSA DNS response (RFC 7672 §2.1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnssecStatus {
+    /// Response was cryptographically authenticated (DNSSEC AD / Secure).
+    Authenticated,
+    /// Zone is unsigned / DNSSEC-insecure; TLSA records MUST NOT be used for DANE.
+    Insecure,
+    /// DNSSEC validation failed (Bogus); delivery MUST fail or defer.
+    Bogus,
+}
+
+/// Result of a DNSSEC-aware TLSA lookup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsaLookupResult {
+    pub status: DnssecStatus,
+    pub records: Vec<TlsaRecord>,
+}

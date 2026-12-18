@@ -92,6 +92,35 @@ pub fn verify_cram_md5_response(challenge: &str, secret: &str, response_hex: &st
     diff == 0
 }
 
+/// Parse an XOAUTH2 SASL payload (`user=<user>\x01auth=Bearer <token>\x01\x01`).
+/// Returns `Some((username, bearer_token))` if well-formed.
+pub fn parse_xoauth2_payload(decoded: &str) -> Option<(String, String)> {
+    let mut user: Option<String> = None;
+    let mut token: Option<String> = None;
+    for part in decoded.split('\x01') {
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(u) = part.strip_prefix("user=") {
+            user = Some(u.to_string());
+        } else if let Some(auth) = part.strip_prefix("auth=") {
+            let trimmed = auth.trim();
+            if let Some(tok) = trimmed
+                .strip_prefix("Bearer ")
+                .or_else(|| trimmed.strip_prefix("bearer "))
+            {
+                if !tok.is_empty() {
+                    token = Some(tok.to_string());
+                }
+            }
+        }
+    }
+    match (user, token) {
+        (Some(u), Some(t)) if !u.is_empty() => Some((u, t)),
+        _ => None,
+    }
+}
+
 /// Pluggable async SMTP authentication backend.
 #[async_trait]
 pub trait AuthBackend: Send + Sync {
@@ -115,6 +144,15 @@ pub trait AuthBackend: Send + Sync {
     async fn cram_md5_secret(&self, _username: &str) -> Result<Option<String>, AuthError> {
         Ok(None)
     }
+
+    /// Verify an XOAUTH2 bearer token for `username` (RFC 7628 / SASL XOAUTH2).
+    async fn verify_xoauth2(
+        &self,
+        _username: &str,
+        _bearer_token: &str,
+    ) -> Result<bool, AuthError> {
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +160,7 @@ struct MemoryAccount {
     password_hash: String,
     app_password_hashes: Vec<String>,
     cram_md5_secret: Option<String>,
+    oauth_tokens: Vec<String>,
     active: bool,
 }
 
@@ -148,6 +187,7 @@ impl InMemoryAuthBackend {
             password_hash: hash,
             app_password_hashes: Vec::new(),
             cram_md5_secret: enable_cram_md5.then(|| password.to_string()),
+            oauth_tokens: Vec::new(),
             active: true,
         };
         self.accounts
@@ -169,6 +209,20 @@ impl InMemoryAuthBackend {
             .get_mut(&username.to_ascii_lowercase())
             .ok_or_else(|| AuthError::Backend(format!("unknown mailbox '{username}'")))?;
         acct.app_password_hashes.push(hash);
+        Ok(())
+    }
+
+    /// Register an active OAuth2 bearer token for `AUTH XOAUTH2`.
+    pub async fn add_oauth_token(
+        &self,
+        username: &str,
+        bearer_token: &str,
+    ) -> Result<(), AuthError> {
+        let mut guard = self.accounts.write().await;
+        let acct = guard
+            .get_mut(&username.to_ascii_lowercase())
+            .ok_or_else(|| AuthError::Backend(format!("unknown mailbox '{username}'")))?;
+        acct.oauth_tokens.push(bearer_token.to_string());
         Ok(())
     }
 }
@@ -202,6 +256,27 @@ impl AuthBackend for InMemoryAuthBackend {
             .get(&key)
             .filter(|a| a.active)
             .and_then(|a| a.cram_md5_secret.clone()))
+    }
+
+    async fn verify_xoauth2(&self, username: &str, bearer_token: &str) -> Result<bool, AuthError> {
+        let key = username.to_ascii_lowercase();
+        let guard = self.accounts.read().await;
+        let Some(acct) = guard.get(&key) else {
+            return Ok(false);
+        };
+        if !acct.active {
+            return Ok(false);
+        }
+        Ok(acct.oauth_tokens.iter().any(|t| {
+            if t.len() != bearer_token.len() {
+                return false;
+            }
+            let mut diff = 0u8;
+            for (a, b) in t.bytes().zip(bearer_token.bytes()) {
+                diff |= a ^ b;
+            }
+            diff == 0
+        }))
     }
 }
 

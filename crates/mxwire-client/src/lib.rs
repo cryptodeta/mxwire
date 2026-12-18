@@ -10,8 +10,11 @@ mod mx;
 
 pub use client::{
     AuthCredentials, ClientConfigOptions, DeliveryReport, OutboundMessage, SmtpClient,
+    SmtpConnectionPool,
 };
-pub use dsn::{DsnReport, QueueDsnBounceHandler};
+pub use dsn::{
+    extract_enhanced_status, should_notify, DsnAction, DsnReport, QueueDsnBounceHandler,
+};
 pub use error::ClientError;
 pub use lmtp::{LmtpClient, LmtpDeliveryReport, LmtpRecipientStatus};
 pub use mx::{

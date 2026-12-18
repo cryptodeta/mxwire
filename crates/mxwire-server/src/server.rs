@@ -15,7 +15,7 @@ use tracing::{info, warn};
 
 use crate::session::{handle_connection, SessionDeps};
 use crate::{
-    AcceptAllRecipientValidator, Authenticator, ListenerConfig, ListenerMode, MailSink,
+    AcceptAllRecipientValidator, Authenticator, Greylister, ListenerConfig, ListenerMode, MailSink,
     NoopSpamFilter, RecipientValidator, RejectAllAuthenticator, ServerConfig, ServerError,
     SlidingWindowRateLimiter, SpamFilterHook,
 };
@@ -29,6 +29,9 @@ pub struct SmtpServer {
     recipient_validator: Arc<dyn RecipientValidator>,
     spam_filter: Arc<dyn SpamFilterHook>,
     rate_limiter: Option<Arc<SlidingWindowRateLimiter>>,
+    greylister: Option<Arc<Greylister>>,
+    pregreet_delay: Duration,
+    enforce_sender_login_match: bool,
     sink: Arc<dyn MailSink>,
 }
 
@@ -51,6 +54,9 @@ impl SmtpServer {
             recipient_validator: Arc::new(AcceptAllRecipientValidator),
             spam_filter: Arc::new(NoopSpamFilter),
             rate_limiter: None,
+            greylister: None,
+            pregreet_delay: Duration::ZERO,
+            enforce_sender_login_match: false,
             sink,
         }
     }
@@ -77,6 +83,24 @@ impl SmtpServer {
 
     pub fn with_rate_limiter(mut self, limiter: Arc<SlidingWindowRateLimiter>) -> Self {
         self.rate_limiter = Some(limiter);
+        self
+    }
+
+    /// Enable triplet greylisting for unauthenticated inbound MX traffic.
+    pub fn with_greylister(mut self, greylister: Arc<Greylister>) -> Self {
+        self.greylister = Some(greylister);
+        self
+    }
+
+    /// Enable Postscreen-style pre-greeting talker detection with the given banner delay.
+    pub fn with_pregreet_delay(mut self, delay: Duration) -> Self {
+        self.pregreet_delay = delay;
+        self
+    }
+
+    /// Enforce Postfix-style `reject_sender_login_mismatch` for authenticated sessions.
+    pub fn with_enforce_sender_login_match(mut self, enforce: bool) -> Self {
+        self.enforce_sender_login_match = enforce;
         self
     }
 
@@ -123,6 +147,9 @@ impl SmtpServer {
             recipient_validator: Arc::clone(&self.recipient_validator),
             spam_filter: Arc::clone(&self.spam_filter),
             rate_limiter: self.rate_limiter.clone(),
+            greylister: self.greylister.clone(),
+            pregreet_delay: self.pregreet_delay,
+            enforce_sender_login_match: self.enforce_sender_login_match,
             sink: Arc::clone(&self.sink),
         });
 

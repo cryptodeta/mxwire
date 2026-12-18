@@ -5,12 +5,13 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chrono::Utc;
-use mxwire_auth::generate_cram_md5_challenge;
+use mxwire_auth::{generate_cram_md5_challenge, parse_xoauth2_payload};
 use mxwire_proto::{
-    dot_unstuff_line, is_data_terminator, AuthMechanism, EnhancedStatusCode, ForwardPath,
-    SessionConfig, SmtpCommand, SmtpReply, SmtpStateMachine, TransitionAction,
+    dot_unstuff_line, is_data_terminator, normalize_message_headers, AuthMechanism,
+    EnhancedStatusCode, ForwardPath, MailTransaction, SessionConfig, SmtpCommand, SmtpReply,
+    SmtpStateMachine, TransitionAction,
 };
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -19,8 +20,9 @@ use tracing::{debug, info_span, warn, Instrument};
 use uuid::Uuid;
 
 use crate::{
-    Authenticator, EnvelopeContext, ListenerMode, MailSink, RecipientValidator, RecipientVerdict,
-    ServerConfig, SlidingWindowRateLimiter, SpamFilterHook, SpamVerdict,
+    Authenticator, EnvelopeContext, GreylistVerdict, Greylister, ListenerMode, MailSink,
+    RecipientValidator, RecipientVerdict, ServerConfig, SlidingWindowRateLimiter, SpamFilterHook,
+    SpamVerdict,
 };
 
 pub struct SessionDeps {
@@ -33,6 +35,9 @@ pub struct SessionDeps {
     pub recipient_validator: Arc<dyn RecipientValidator>,
     pub spam_filter: Arc<dyn SpamFilterHook>,
     pub rate_limiter: Option<Arc<SlidingWindowRateLimiter>>,
+    pub greylister: Option<Arc<Greylister>>,
+    pub pregreet_delay: Duration,
+    pub enforce_sender_login_match: bool,
     pub sink: Arc<dyn MailSink>,
 }
 
@@ -72,6 +77,7 @@ async fn handle_connection_inner(
             AuthMechanism::Plain,
             AuthMechanism::Login,
             AuthMechanism::CramMd5,
+            AuthMechanism::XOAuth2,
         ],
     };
 
@@ -101,6 +107,27 @@ async fn handle_connection_inner(
             }
         }
         return;
+    }
+
+    // Postscreen pre-greeting talker detection: if client transmits bytes before our 220 banner, reject.
+    if !deps.pregreet_delay.is_zero() {
+        let mut peek_buf = [0u8; 1];
+        if let Ok(Ok(n)) = timeout(deps.pregreet_delay, stream.peek(&mut peek_buf)).await {
+            if n > 0 {
+                let mut s = stream;
+                let _ = write_reply(
+                    &mut s,
+                    &SmtpReply::perm_fail(
+                        550,
+                        EnhancedStatusCode(5, 5, 1),
+                        "Protocol error: premature input before greeting",
+                    ),
+                    cmd_timeout,
+                )
+                .await;
+                return;
+            }
+        }
     }
 
     let mut reader = BufReader::new(stream);
@@ -155,6 +182,7 @@ where
     let cmd_timeout = deps.server_config.limits.command_timeout;
     let max_line = deps.server_config.limits.max_line_len;
     let mut resolved_recipients: Vec<String> = Vec::new();
+    let mut bdat_buf: Vec<u8> = Vec::new();
 
     loop {
         if *shutdown.borrow() {
@@ -223,7 +251,7 @@ where
             }
         };
 
-        // Reset resolved recipient cache on new transaction or RSET/EHLO/HELO
+        // Reset resolved recipient cache & BDAT buffer on new transaction or RSET/EHLO/HELO
         if matches!(
             cmd,
             SmtpCommand::MailFrom { .. }
@@ -232,6 +260,56 @@ where
                 | SmtpCommand::Helo { .. }
         ) {
             resolved_recipients.clear();
+            bdat_buf.clear();
+        }
+
+        // Postfix-style reject_sender_login_mismatch enforcement for authenticated sessions
+        if deps.enforce_sender_login_match {
+            if let SmtpCommand::MailFrom { ref path, .. } = cmd {
+                if let Some(auth_user) = sm.authenticated_user() {
+                    if let Some(mb) = path.as_mailbox() {
+                        let sender = mb.to_string();
+                        match deps.authenticator.owns_sender(auth_user, &sender).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                if write_reply(
+                                    reader.get_mut(),
+                                    &SmtpReply::perm_fail(
+                                        553,
+                                        EnhancedStatusCode(5, 7, 1),
+                                        format!(
+                                            "Sender address <{sender}> rejected: not owned by user {auth_user}"
+                                        ),
+                                    ),
+                                    cmd_timeout,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    return LoopExit::Done;
+                                }
+                                continue;
+                            }
+                            Err(_) => {
+                                if write_reply(
+                                    reader.get_mut(),
+                                    &SmtpReply::temp_fail(
+                                        EnhancedStatusCode(4, 3, 0),
+                                        "Temporary sender ownership lookup failure",
+                                    ),
+                                    cmd_timeout,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    return LoopExit::Done;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Validate recipient with RecipientValidator hook before mutating the state machine.
@@ -259,6 +337,26 @@ where
                     .await
                 {
                     Ok(RecipientVerdict::Accept(targets)) => {
+                        // Triplet greylisting for unauthenticated inbound MX traffic
+                        if sm.authenticated_user().is_none() {
+                            if let Some(gl) = &deps.greylister {
+                                if let GreylistVerdict::Defer(reason) =
+                                    gl.check(peer_ip, &ctx.reverse_path, &rcpt_str).await
+                                {
+                                    if write_reply(
+                                        reader.get_mut(),
+                                        &SmtpReply::temp_fail(EnhancedStatusCode(4, 7, 1), reason),
+                                        cmd_timeout,
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        return LoopExit::Done;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         resolved_recipients.extend(targets);
                     }
                     Ok(RecipientVerdict::Reject { code, reason }) => {
@@ -367,6 +465,24 @@ where
                     return LoopExit::Done;
                 }
             }
+            TransitionAction::ReceiveBdat { size, last } => {
+                if handle_bdat(
+                    reader,
+                    peer_ip,
+                    sm,
+                    deps,
+                    &mut resolved_recipients,
+                    &mut bdat_buf,
+                    size,
+                    last,
+                    cmd_timeout,
+                )
+                .await
+                .is_err()
+                {
+                    return LoopExit::Done;
+                }
+            }
             TransitionAction::Close(reply) => {
                 let _ = write_reply(reader.get_mut(), &reply, cmd_timeout).await;
                 return LoopExit::Done;
@@ -452,6 +568,52 @@ where
                     write_reply(reader.get_mut(), &SmtpReply::auth_ok(), cmd_timeout).await
                 }
                 Ok(false) => write_auth_failed(reader.get_mut(), cmd_timeout).await,
+                Err(_) => write_auth_temp_fail(reader.get_mut(), cmd_timeout).await,
+            }
+        }
+        AuthMechanism::XOAuth2 => {
+            let b64 = if let Some(resp) = initial_response {
+                resp
+            } else {
+                write_reply(
+                    reader.get_mut(),
+                    &SmtpReply::auth_challenge(""),
+                    cmd_timeout,
+                )
+                .await?;
+                read_trimmed_line(reader, max_line, cmd_timeout).await?
+            };
+            let Some(decoded_bytes) = B64.decode(b64.trim()).ok() else {
+                return write_invalid_sasl(reader.get_mut(), cmd_timeout).await;
+            };
+            let Ok(decoded) = String::from_utf8(decoded_bytes) else {
+                return write_invalid_sasl(reader.get_mut(), cmd_timeout).await;
+            };
+            let Some((username, bearer_token)) = parse_xoauth2_payload(&decoded) else {
+                return write_invalid_sasl(reader.get_mut(), cmd_timeout).await;
+            };
+            match deps
+                .authenticator
+                .authenticate_xoauth2(&username, &bearer_token)
+                .await
+            {
+                Ok(true) => {
+                    sm.on_auth_succeeded(username);
+                    write_reply(reader.get_mut(), &SmtpReply::auth_ok(), cmd_timeout).await
+                }
+                Ok(false) => {
+                    // XOAUTH2 spec: send 334 with base64 JSON error, wait for empty client line, then 535.
+                    let err_json =
+                        r#"{"status":"400","schemes":"Bearer","scope":"https://mail.local/"}"#;
+                    write_reply(
+                        reader.get_mut(),
+                        &SmtpReply::auth_challenge(B64.encode(err_json.as_bytes())),
+                        cmd_timeout,
+                    )
+                    .await?;
+                    let _ = read_trimmed_line(reader, max_line, cmd_timeout).await;
+                    write_auth_failed(reader.get_mut(), cmd_timeout).await
+                }
                 Err(_) => write_auth_temp_fail(reader.get_mut(), cmd_timeout).await,
             }
         }
@@ -599,6 +761,94 @@ where
         .await;
     }
 
+    deliver_received_message(
+        reader,
+        peer_ip,
+        sm,
+        deps,
+        resolved_recipients,
+        tx,
+        body,
+        cmd_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_bdat<S>(
+    reader: &mut BufReader<S>,
+    peer_ip: IpAddr,
+    sm: &mut SmtpStateMachine,
+    deps: &SessionDeps,
+    resolved_recipients: &mut Vec<String>,
+    bdat_buf: &mut Vec<u8>,
+    size: u64,
+    last: bool,
+    cmd_timeout: Duration,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let chunk_len = usize::try_from(size).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "BDAT chunk size overflow")
+    })?;
+    if chunk_len > 0 {
+        let mut chunk = vec![0u8; chunk_len];
+        timeout(cmd_timeout, reader.read_exact(&mut chunk))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "BDAT read timeout")
+            })??;
+        bdat_buf.extend_from_slice(&chunk);
+    }
+
+    if !last {
+        return write_reply(
+            reader.get_mut(),
+            &SmtpReply::ok(format!("{size} octets received")),
+            cmd_timeout,
+        )
+        .await;
+    }
+
+    let body = std::mem::take(bdat_buf);
+    let Some(tx) = sm.finish_data() else {
+        resolved_recipients.clear();
+        return write_reply(
+            reader.get_mut(),
+            &SmtpReply::temp_fail(EnhancedStatusCode(4, 3, 0), "Missing transaction state"),
+            cmd_timeout,
+        )
+        .await;
+    };
+
+    deliver_received_message(
+        reader,
+        peer_ip,
+        sm,
+        deps,
+        resolved_recipients,
+        tx,
+        body,
+        cmd_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_received_message<S>(
+    reader: &mut BufReader<S>,
+    peer_ip: IpAddr,
+    sm: &mut SmtpStateMachine,
+    deps: &SessionDeps,
+    resolved_recipients: &mut Vec<String>,
+    tx: MailTransaction,
+    mut body: Vec<u8>,
+    cmd_timeout: Duration,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // Check sliding-window rate limiter (per-IP & per-user)
     if let Some(limiter) = &deps.rate_limiter {
         if let Err(reason) = limiter
@@ -684,6 +934,14 @@ where
             .await;
         }
     }
+
+    // Normalize missing RFC 5322 Message-ID and Date headers (Postfix cleanup parity)
+    let body = normalize_message_headers(
+        &body,
+        &deps.server_config.hostname,
+        &Uuid::new_v4().to_string(),
+        &Utc::now().to_rfc2822(),
+    );
 
     // Prepend RFC 5321 / RFC 8601 Received trace header
     let received_header = build_received_header(&deps.server_config.hostname, &ctx);

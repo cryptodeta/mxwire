@@ -7,7 +7,9 @@ use tokio::io::AsyncWriteExt;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::{EnqueueRequest, QueueError, QueueStats, QueueStatus, QueueStore, QueuedMessage};
+use crate::{
+    DsnMetadata, EnqueueRequest, QueueError, QueueStats, QueueStatus, QueueStore, QueuedMessage,
+};
 
 /// Crash-safe local filesystem queue store.
 ///
@@ -67,6 +69,14 @@ impl FsQueueStore {
 #[async_trait]
 impl QueueStore for FsQueueStore {
     async fn enqueue(&self, req: EnqueueRequest) -> Result<QueuedMessage, QueueError> {
+        self.enqueue_with_dsn(req, None).await
+    }
+
+    async fn enqueue_with_dsn(
+        &self,
+        req: EnqueueRequest,
+        dsn: Option<DsnMetadata>,
+    ) -> Result<QueuedMessage, QueueError> {
         let id = Uuid::new_v4();
         let now = Utc::now();
         let msg = QueuedMessage {
@@ -82,6 +92,7 @@ impl QueueStore for FsQueueStore {
             last_error: None,
             client_ip: req.client_ip,
             auth_user: req.auth_user,
+            dsn,
         };
 
         // Write body before metadata so a crash never leaves metadata pointing to a missing body.

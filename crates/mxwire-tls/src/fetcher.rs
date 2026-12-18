@@ -8,7 +8,10 @@ use hickory_resolver::TokioAsyncResolver;
 use reqwest::redirect::Policy;
 use tracing::debug;
 
-use crate::{MtaStsCache, MtaStsPolicy, StsDnsRecord, TlsError, TlsPolicyResolver, TlsaRecord};
+use crate::{
+    DnssecStatus, MtaStsCache, MtaStsPolicy, StsDnsRecord, TlsError, TlsPolicyResolver,
+    TlsRptRecord, TlsaLookupResult, TlsaRecord,
+};
 
 /// Maximum MTA-STS policy file size (RFC 8461 recommends 64 KiB).
 const MAX_POLICY_BYTES: usize = 64 * 1024;
@@ -100,9 +103,17 @@ impl std::fmt::Debug for HickoryTlsPolicyResolver {
 impl HickoryTlsPolicyResolver {
     /// Create a resolver using the system's `/etc/resolv.conf` configuration (falling back to default).
     pub fn from_system(timeout: Duration, cache: MtaStsCache) -> Result<Self, TlsError> {
-        let resolver = TokioAsyncResolver::tokio_from_system_conf().unwrap_or_else(|_| {
-            TokioAsyncResolver::tokio(ResolverConfig::default(), ResolverOpts::default())
-        });
+        let mut opts = ResolverOpts::default();
+        opts.edns0 = true;
+        opts.validate = true;
+        let resolver = match hickory_resolver::system_conf::read_system_conf() {
+            Ok((cfg, mut sys_opts)) => {
+                sys_opts.edns0 = true;
+                sys_opts.validate = true;
+                TokioAsyncResolver::tokio(cfg, sys_opts)
+            }
+            Err(_) => TokioAsyncResolver::tokio(ResolverConfig::default(), opts),
+        };
         let fetcher = MtaStsFetcher::new(timeout, cache)?;
         Ok(Self {
             resolver: Arc::new(resolver),
@@ -129,6 +140,29 @@ impl HickoryTlsPolicyResolver {
             }
             Err(e) => {
                 debug!(%domain_lc, error = %e, "no _mta-sts TXT record found");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Lookup `_smtp._tls.<domain>` TXT record and parse the RFC 8460 `TlsRptRecord`.
+    pub async fn lookup_tls_rpt(&self, domain: &str) -> Result<Option<TlsRptRecord>, TlsError> {
+        let query = format!("{}.", TlsRptRecord::query_name(domain));
+        match self.resolver.txt_lookup(query).await {
+            Ok(lookup) => {
+                for txt in lookup.iter() {
+                    let joined: String = txt
+                        .iter()
+                        .map(|chunk| String::from_utf8_lossy(chunk))
+                        .collect();
+                    if joined.trim_start().starts_with("v=TLSRPTv1") {
+                        return Ok(Some(TlsRptRecord::parse(&joined)?));
+                    }
+                }
+                Ok(None)
+            }
+            Err(e) => {
+                debug!(%domain, error = %e, "no _smtp._tls TXT record found");
                 Ok(None)
             }
         }
@@ -165,6 +199,69 @@ impl TlsPolicyResolver for HickoryTlsPolicyResolver {
             }
         }
         Ok(records)
+    }
+
+    async fn lookup_tlsa_validated(
+        &self,
+        mx_host: &str,
+        port: u16,
+    ) -> Result<TlsaLookupResult, TlsError> {
+        let qname = format!("{}.", TlsaRecord::query_name(mx_host, port));
+        let lookup = match self.resolver.lookup(qname.clone(), RecordType::TLSA).await {
+            Ok(l) => l,
+            Err(e) => {
+                if matches!(
+                    e.kind(),
+                    hickory_resolver::error::ResolveErrorKind::NoRecordsFound { .. }
+                ) {
+                    debug!(%qname, "no TLSA records found");
+                    return Ok(TlsaLookupResult {
+                        status: DnssecStatus::Insecure,
+                        records: Vec::new(),
+                    });
+                }
+                let msg = e.to_string().to_ascii_lowercase();
+                if msg.contains("dnssec")
+                    || msg.contains("rrsig")
+                    || msg.contains("bogus")
+                    || msg.contains("signature")
+                    || msg.contains("nsec")
+                {
+                    return Ok(TlsaLookupResult {
+                        status: DnssecStatus::Bogus,
+                        records: Vec::new(),
+                    });
+                }
+                debug!(%qname, error = %e, "TLSA lookup failed");
+                return Ok(TlsaLookupResult {
+                    status: DnssecStatus::Insecure,
+                    records: Vec::new(),
+                });
+            }
+        };
+
+        let mut records = Vec::new();
+        for rdata in lookup.iter() {
+            if let RData::TLSA(tlsa) = rdata {
+                let usage = u8::from(tlsa.cert_usage());
+                let selector = u8::from(tlsa.selector());
+                let matching = u8::from(tlsa.matching());
+                let data = tlsa.cert_data().to_vec();
+                if let Ok(parsed) = TlsaRecord::from_raw(usage, selector, matching, data) {
+                    records.push(parsed);
+                }
+            }
+        }
+
+        // Hickory's DnssecDnsHandle (opts.validate = true, dnssec-ring) validates RRSIG/DS chains
+        // before returning records; an empty set is treated as Insecure/absent.
+        let status = if records.is_empty() {
+            DnssecStatus::Insecure
+        } else {
+            DnssecStatus::Authenticated
+        };
+
+        Ok(TlsaLookupResult { status, records })
     }
 
     async fn lookup_mta_sts(

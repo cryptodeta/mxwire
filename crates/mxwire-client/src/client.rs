@@ -1,5 +1,6 @@
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -71,6 +72,89 @@ pub struct DeliveryReport {
     pub response_message: String,
 }
 
+enum PooledStream {
+    Plain(BufReader<TcpStream>),
+    Tls(Box<BufReader<tokio_rustls::client::TlsStream<TcpStream>>>),
+}
+
+struct PooledConn {
+    stream: PooledStream,
+    exts: Vec<EsmtpExtension>,
+    tls_used: bool,
+    last_used: Instant,
+    uses: usize,
+}
+
+/// Outbound SMTP connection cache / pool (modeled after Postfix `scache`) that reuses
+/// established (optionally STARTTLS + AUTH'd) connections across deliveries to the same MX.
+pub struct SmtpConnectionPool {
+    max_idle_per_host: usize,
+    idle_ttl: Duration,
+    max_uses: usize,
+    idle: Mutex<HashMap<(String, u16), Vec<PooledConn>>>,
+}
+
+impl std::fmt::Debug for SmtpConnectionPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpConnectionPool")
+            .field("max_idle_per_host", &self.max_idle_per_host)
+            .field("idle_ttl", &self.idle_ttl)
+            .field("max_uses", &self.max_uses)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SmtpConnectionPool {
+    pub fn new(max_idle_per_host: usize, idle_ttl: Duration, max_uses: usize) -> Self {
+        Self {
+            max_idle_per_host: max_idle_per_host.max(1),
+            idle_ttl,
+            max_uses: max_uses.max(1),
+            idle: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn take(&self, host: &str, port: u16) -> Option<PooledConn> {
+        let key = (host.to_ascii_lowercase(), port);
+        let mut guard = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = guard.get_mut(&key)?;
+        while let Some(conn) = list.pop() {
+            if conn.last_used.elapsed() <= self.idle_ttl && conn.uses < self.max_uses {
+                return Some(conn);
+            }
+        }
+        None
+    }
+
+    fn put(&self, host: &str, port: u16, mut conn: PooledConn) {
+        if conn.uses >= self.max_uses {
+            return;
+        }
+        conn.last_used = Instant::now();
+        let key = (host.to_ascii_lowercase(), port);
+        let mut guard = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = guard.entry(key).or_default();
+        if list.len() < self.max_idle_per_host {
+            list.push(conn);
+        }
+    }
+
+    /// Number of currently cached idle connections across all destinations.
+    pub fn idle_count(&self) -> usize {
+        let guard = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.values().map(Vec::len).sum()
+    }
+}
+
 /// Async outbound SMTP delivery client supporting STARTTLS, Implicit TLS (SMTPS),
 /// MTA-STS/DANE TLS policy, PIPELINING, 8BITMIME, SIZE, AUTH PLAIN/LOGIN,
 /// sender-dependent relayhosts, and RFC 6376 DKIM outbound signing.
@@ -80,6 +164,7 @@ pub struct SmtpClient {
     tls_config: Arc<ClientConfig>,
     dkim_signer: Option<Arc<DkimSigner>>,
     relay_map: Option<Arc<SenderRelayMap>>,
+    pool: Option<Arc<SmtpConnectionPool>>,
 }
 
 impl std::fmt::Debug for SmtpClient {
@@ -100,6 +185,7 @@ impl SmtpClient {
             tls_config,
             dkim_signer: None,
             relay_map: None,
+            pool: None,
         })
     }
 
@@ -109,7 +195,14 @@ impl SmtpClient {
             tls_config,
             dkim_signer: None,
             relay_map: None,
+            pool: None,
         }
+    }
+
+    /// Enable outbound SMTP connection pooling/reuse.
+    pub fn with_connection_pool(mut self, pool: Arc<SmtpConnectionPool>) -> Self {
+        self.pool = Some(pool);
+        self
     }
 
     /// Attach an RFC 6376 DKIM signer (Ed25519 or RSA-SHA256) to sign outbound messages automatically.
@@ -144,6 +237,7 @@ impl SmtpClient {
                         tls_config: Arc::clone(&self.tls_config),
                         dkim_signer: self.dkim_signer.clone(),
                         relay_map: None,
+                        pool: self.pool.clone(),
                     };
                     return if relay.implicit_tls {
                         relay_client
@@ -263,6 +357,7 @@ impl SmtpClient {
             tls_config: Arc::clone(&self.tls_config),
             dkim_signer: self.dkim_signer.clone(),
             relay_map: None,
+            pool: self.pool.clone(),
         };
         let dane = match &policy.source {
             TlsPolicySource::Dane(recs) => Some(recs.clone()),
@@ -277,6 +372,51 @@ impl SmtpClient {
         msg: &OutboundMessage,
         dane_records: Option<Vec<TlsaRecord>>,
     ) -> Result<DeliveryReport, ClientError> {
+        // Attempt pooled connection reuse first (Postfix scache parity).
+        if let Some(pool) = &self.pool {
+            if let Some(mut pooled) = pool.take(&target.exchange, target.port) {
+                let rset_ok = match &mut pooled.stream {
+                    PooledStream::Plain(r) => {
+                        write_cmd(r, &SmtpCommand::Rset, self.options.command_timeout)
+                            .await
+                            .is_ok()
+                            && read_reply(r, self.options.command_timeout)
+                                .await
+                                .is_ok_and(|rep| rep.code == 250)
+                    }
+                    PooledStream::Tls(r) => {
+                        write_cmd(r, &SmtpCommand::Rset, self.options.command_timeout)
+                            .await
+                            .is_ok()
+                            && read_reply(r, self.options.command_timeout)
+                                .await
+                                .is_ok_and(|rep| rep.code == 250)
+                    }
+                };
+                if rset_ok {
+                    let send_res = match &mut pooled.stream {
+                        PooledStream::Plain(r) => {
+                            self.send_message_only(r, &pooled.exts, msg, false).await
+                        }
+                        PooledStream::Tls(r) => {
+                            self.send_message_only(r, &pooled.exts, msg, false).await
+                        }
+                    };
+                    if let Ok((code, response_message)) = send_res {
+                        let tls_used = pooled.tls_used;
+                        pooled.uses += 1;
+                        pool.put(&target.exchange, target.port, pooled);
+                        return Ok(DeliveryReport {
+                            target: target.clone(),
+                            tls_used,
+                            response_code: code,
+                            response_message,
+                        });
+                    }
+                }
+            }
+        }
+
         let addr = format!("{}:{}", target.exchange, target.port);
         let tcp = timeout(self.options.connect_timeout, TcpStream::connect(&addr))
             .await
@@ -355,9 +495,25 @@ impl SmtpClient {
             let mut tls_reader = BufReader::new(tls_stream);
             // RFC 3207 §4.2: MUST re-issue EHLO after STARTTLS
             let tls_exts = self.send_ehlo(&mut tls_reader).await?;
-            let (code, response_message) = self
-                .authenticate_and_send_message(&mut tls_reader, &tls_exts, msg)
+            let keep_alive = self.pool.is_some();
+            self.authenticate_session(&mut tls_reader, &tls_exts)
                 .await?;
+            let (code, response_message) = self
+                .send_message_only(&mut tls_reader, &tls_exts, msg, !keep_alive)
+                .await?;
+            if let Some(pool) = &self.pool {
+                pool.put(
+                    &target.exchange,
+                    target.port,
+                    PooledConn {
+                        stream: PooledStream::Tls(Box::new(tls_reader)),
+                        exts: tls_exts,
+                        tls_used: true,
+                        last_used: Instant::now(),
+                        uses: 1,
+                    },
+                );
+            }
 
             Ok(DeliveryReport {
                 target: target.clone(),
@@ -366,9 +522,24 @@ impl SmtpClient {
                 response_message,
             })
         } else {
+            let keep_alive = self.pool.is_some();
+            self.authenticate_session(&mut reader, &exts).await?;
             let (code, response_message) = self
-                .authenticate_and_send_message(&mut reader, &exts, msg)
+                .send_message_only(&mut reader, &exts, msg, !keep_alive)
                 .await?;
+            if let Some(pool) = &self.pool {
+                pool.put(
+                    &target.exchange,
+                    target.port,
+                    PooledConn {
+                        stream: PooledStream::Plain(reader),
+                        exts,
+                        tls_used: false,
+                        last_used: Instant::now(),
+                        uses: 1,
+                    },
+                );
+            }
             Ok(DeliveryReport {
                 target: target.clone(),
                 tls_used: false,
@@ -411,6 +582,18 @@ impl SmtpClient {
         exts: &[EsmtpExtension],
         msg: &OutboundMessage,
     ) -> Result<(u16, String), ClientError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        self.authenticate_session(reader, exts).await?;
+        self.send_message_only(reader, exts, msg, true).await
+    }
+
+    async fn authenticate_session<S>(
+        &self,
+        reader: &mut BufReader<S>,
+        exts: &[EsmtpExtension],
+    ) -> Result<(), ClientError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -475,6 +658,19 @@ impl SmtpClient {
             }
         }
 
+        Ok(())
+    }
+
+    async fn send_message_only<S>(
+        &self,
+        reader: &mut BufReader<S>,
+        exts: &[EsmtpExtension],
+        msg: &OutboundMessage,
+        send_quit: bool,
+    ) -> Result<(u16, String), ClientError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         // Optional outbound DKIM signing prior to transmission
         let payload_bytes: Vec<u8> = if let Some(signer) = &self.dkim_signer {
             signer.sign_message(&msg.raw_data)?
@@ -545,14 +741,10 @@ impl SmtpClient {
             expect_code(&data_reply, 354)?;
         }
 
-        // Stream dot-stuffed payload + terminator with write timeout
+        // Stream dot-stuffed payload (dot_stuff already appends the terminating CRLF.CRLF)
         let stuffed = dot_stuff(&payload_bytes);
         timeout(self.options.command_timeout, async {
             reader.get_mut().write_all(&stuffed).await?;
-            if !stuffed.ends_with(b"\r\n") {
-                reader.get_mut().write_all(b"\r\n").await?;
-            }
-            reader.get_mut().write_all(b".\r\n").await?;
             reader.get_mut().flush().await
         })
         .await
@@ -561,9 +753,10 @@ impl SmtpClient {
         let final_reply = read_reply(reader, self.options.command_timeout).await?;
         expect_2xx(&final_reply)?;
 
-        // Graceful QUIT
-        let _ = write_cmd(reader, &SmtpCommand::Quit, self.options.command_timeout).await;
-        let _ = read_reply(reader, self.options.command_timeout).await;
+        if send_quit {
+            let _ = write_cmd(reader, &SmtpCommand::Quit, self.options.command_timeout).await;
+            let _ = read_reply(reader, self.options.command_timeout).await;
+        }
 
         Ok((final_reply.code, final_reply.lines.join(" ")))
     }

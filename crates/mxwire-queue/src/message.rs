@@ -22,6 +22,18 @@ pub enum QueueStatus {
     Corrupt,
 }
 
+/// RFC 3461 Delivery Status Notification (DSN) envelope parameters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DsnMetadata {
+    pub envid: Option<String>,
+    /// `Some(true)` = `RET=FULL`, `Some(false)` = `RET=HDRS`, `None` = default (`HDRS`).
+    pub ret_full: Option<bool>,
+    /// Raw `NOTIFY=` value (e.g. `NEVER`, `SUCCESS,FAILURE,DELAY`).
+    pub notify: Option<String>,
+    /// Raw `ORCPT=` value (e.g. `rfc822;user@example.com`).
+    pub orcpt: Option<String>,
+}
+
 /// Envelope metadata for a queued email message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedMessage {
@@ -38,6 +50,8 @@ pub struct QueuedMessage {
     pub last_error: Option<String>,
     pub client_ip: Option<String>,
     pub auth_user: Option<String>,
+    #[serde(default)]
+    pub dsn: Option<DsnMetadata>,
 }
 
 /// Request payload to enqueue a new message.

@@ -56,6 +56,10 @@ pub enum SmtpCommand {
         params: RcptParams,
     },
     Data,
+    Bdat {
+        size: u64,
+        last: bool,
+    },
     Rset,
     Noop(Option<String>),
     Quit,
@@ -118,6 +122,7 @@ impl SmtpCommand {
                 }
                 Ok(Self::Data)
             }
+            "BDAT" => parse_bdat(rest),
             "RSET" => Ok(Self::Rset),
             "NOOP" => {
                 let arg = rest.trim();
@@ -197,6 +202,8 @@ impl SmtpCommand {
                 out
             }
             Self::Data => "DATA\r\n".to_string(),
+            Self::Bdat { size, last: true } => format!("BDAT {size} LAST\r\n"),
+            Self::Bdat { size, last: false } => format!("BDAT {size}\r\n"),
             Self::Rset => "RSET\r\n".to_string(),
             Self::Noop(None) => "NOOP\r\n".to_string(),
             Self::Noop(Some(arg)) => format!("NOOP {arg}\r\n"),
@@ -369,4 +376,41 @@ fn parse_auth(rest: &str) -> Result<SmtpCommand, ProtoError> {
         mechanism,
         initial_response,
     })
+}
+
+fn parse_bdat(rest: &str) -> Result<SmtpCommand, ProtoError> {
+    let mut parts = rest.split_whitespace();
+    let size_str = parts.next().ok_or_else(|| ProtoError::InvalidSyntax {
+        command: "BDAT",
+        reason: "missing chunk size".to_string(),
+    })?;
+    if !size_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ProtoError::InvalidSyntax {
+            command: "BDAT",
+            reason: format!("invalid chunk size '{size_str}'"),
+        });
+    }
+    let size = size_str
+        .parse::<u64>()
+        .map_err(|_| ProtoError::InvalidSyntax {
+            command: "BDAT",
+            reason: format!("chunk size overflow '{size_str}'"),
+        })?;
+    let last = match parts.next() {
+        None => false,
+        Some(tok) if tok.eq_ignore_ascii_case("LAST") => true,
+        Some(other) => {
+            return Err(ProtoError::InvalidSyntax {
+                command: "BDAT",
+                reason: format!("unexpected BDAT argument '{other}'"),
+            });
+        }
+    };
+    if parts.next().is_some() {
+        return Err(ProtoError::InvalidSyntax {
+            command: "BDAT",
+            reason: "unexpected extra arguments".to_string(),
+        });
+    }
+    Ok(SmtpCommand::Bdat { size, last })
 }

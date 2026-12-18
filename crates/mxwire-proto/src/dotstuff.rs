@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 /// RFC 5321 §4.5.2 dot-stuffing for outbound SMTP `DATA` transmission.
 ///
 /// Ensures every line ends with `\r\n`, doubles any leading `.` on a line,
@@ -53,4 +55,80 @@ pub fn is_data_terminator(line: &[u8]) -> bool {
         .or_else(|| line.strip_suffix(b"\n"))
         .unwrap_or(line);
     stripped == b"."
+}
+
+/// Normalize an RFC 5322 message header block (modeled after Postfix `cleanup_message.c`):
+///
+/// - Preserves existing `Message-ID:` and `Date:` headers untouched.
+/// - Synthesizes `Message-ID: <{message_id_token}@{hostname}>\r\n` if absent.
+/// - Synthesizes `Date: {rfc2822_date}\r\n` if absent.
+/// - Handles both `\r\n\r\n` and `\n\n` header/body separators safely without corrupting binary bodies.
+pub fn normalize_message_headers(
+    raw: &[u8],
+    hostname: &str,
+    message_id_token: &str,
+    rfc2822_date: &str,
+) -> Vec<u8> {
+    let header_end = find_header_end(raw).unwrap_or(raw.len());
+    let header_slice = &raw[..header_end];
+
+    let mut has_message_id = false;
+    let mut has_date = false;
+
+    for line in header_slice.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() || line[0] == b' ' || line[0] == b'\t' {
+            continue;
+        }
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            let name = &line[..colon];
+            if name.eq_ignore_ascii_case(b"Message-ID") {
+                has_message_id = true;
+            } else if name.eq_ignore_ascii_case(b"Date") {
+                has_date = true;
+            }
+        }
+    }
+
+    if has_message_id && has_date {
+        return raw.to_vec();
+    }
+
+    let mut prefix = String::new();
+    if !has_message_id {
+        let _ = write!(prefix, "Message-ID: <{message_id_token}@{hostname}>\r\n");
+    }
+    if !has_date {
+        let _ = write!(prefix, "Date: {rfc2822_date}\r\n");
+    }
+
+    let mut out = Vec::with_capacity(prefix.len() + raw.len());
+    out.extend_from_slice(prefix.as_bytes());
+    out.extend_from_slice(raw);
+    out
+}
+
+/// Extract only the RFC 5322 header section (up to the blank line separator) for `RET=HDRS` DSNs.
+pub fn extract_headers(raw: &[u8]) -> &[u8] {
+    match find_header_end(raw) {
+        Some(idx) => &raw[..idx],
+        None => raw,
+    }
+}
+
+fn find_header_end(raw: &[u8]) -> Option<usize> {
+    for i in 0..raw.len() {
+        if i + 3 < raw.len()
+            && raw[i] == b'\r'
+            && raw[i + 1] == b'\n'
+            && raw[i + 2] == b'\r'
+            && raw[i + 3] == b'\n'
+        {
+            return Some(i + 2);
+        }
+        if i + 1 < raw.len() && raw[i] == b'\n' && raw[i + 1] == b'\n' {
+            return Some(i + 1);
+        }
+    }
+    None
 }

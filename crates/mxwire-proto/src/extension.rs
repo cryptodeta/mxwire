@@ -2,12 +2,13 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// Supported SASL authentication mechanisms (RFC 4954).
+/// Supported SASL authentication mechanisms (RFC 4954, RFC 7628).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AuthMechanism {
     Plain,
     Login,
     CramMd5,
+    XOAuth2,
 }
 
 impl AuthMechanism {
@@ -16,6 +17,7 @@ impl AuthMechanism {
             "PLAIN" => Some(Self::Plain),
             "LOGIN" => Some(Self::Login),
             "CRAM-MD5" => Some(Self::CramMd5),
+            "XOAUTH2" => Some(Self::XOAuth2),
             _ => None,
         }
     }
@@ -25,6 +27,7 @@ impl AuthMechanism {
             Self::Plain => "PLAIN",
             Self::Login => "LOGIN",
             Self::CramMd5 => "CRAM-MD5",
+            Self::XOAuth2 => "XOAUTH2",
         }
     }
 }
@@ -44,6 +47,8 @@ pub enum EsmtpExtension {
     EightBitMime,
     /// RFC 1870 message size declaration (0 means no fixed limit advertised).
     Size(u64),
+    /// RFC 3030 binary chunking transfer (`BDAT`).
+    Chunking,
     /// RFC 3207 opportunistic/mandatory STARTTLS.
     StartTls,
     /// RFC 4954 SMTP authentication mechanisms.
@@ -64,6 +69,7 @@ impl EsmtpExtension {
             Self::EightBitMime => "8BITMIME".to_string(),
             Self::Size(0) => "SIZE".to_string(),
             Self::Size(max) => format!("SIZE {max}"),
+            Self::Chunking => "CHUNKING".to_string(),
             Self::StartTls => "STARTTLS".to_string(),
             Self::Auth(mechs) => {
                 let list = mechs
@@ -93,6 +99,7 @@ impl EsmtpExtension {
                     .unwrap_or(0);
                 Some(Self::Size(size))
             }
+            "CHUNKING" => Some(Self::Chunking),
             "STARTTLS" => Some(Self::StartTls),
             "AUTH" => {
                 let mechs: Vec<AuthMechanism> = parts.filter_map(AuthMechanism::parse).collect();

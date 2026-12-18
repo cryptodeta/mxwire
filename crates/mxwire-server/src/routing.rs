@@ -195,3 +195,69 @@ impl RecipientValidator for VirtualRouter {
         }
     }
 }
+
+/// Target delivery transport for Postfix-compatible `transport_maps`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportTarget {
+    /// Local delivery via LMTP socket/address (e.g. `127.0.0.1:24`).
+    LocalLmtp(String),
+    /// Outbound SMTP relay to a specific host and port.
+    SmtpRelay { host: String, port: u16 },
+    /// Silently discard accepted mail.
+    Discard,
+    /// Reject mail with a custom SMTP status code and message.
+    Error { code: u16, message: String },
+    /// Hold mail in the queue for administrative inspection.
+    Hold { reason: String },
+}
+
+/// Postfix-compatible `transport_maps` routing table with precedence:
+/// exact address > exact domain > `.parent.domain` > `*` default.
+#[derive(Debug, Clone, Default)]
+pub struct TransportMap {
+    rules: Arc<RwLock<HashMap<String, TransportTarget>>>,
+}
+
+impl TransportMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert a transport rule for an exact address (`user@example.com`), domain (`example.com`),
+    /// subdomain wildcard (`.example.com`), or default (`*`).
+    pub async fn add_rule(&self, pattern: &str, target: TransportTarget) {
+        self.rules
+            .write()
+            .await
+            .insert(pattern.trim().to_ascii_lowercase(), target);
+    }
+
+    /// Lookup the highest-precedence transport target for `recipient`.
+    pub async fn lookup(&self, recipient: &str) -> Option<TransportTarget> {
+        let rcpt = recipient.trim().to_ascii_lowercase();
+        let rules = self.rules.read().await;
+
+        // 1. Exact address match
+        if let Some(t) = rules.get(&rcpt) {
+            return Some(t.clone());
+        }
+
+        // 2. Domain & parent-domain (.example.com) match
+        if let Some((_, domain)) = rcpt.rsplit_once('@') {
+            if let Some(t) = rules.get(domain) {
+                return Some(t.clone());
+            }
+            let mut rest = domain;
+            while let Some((_, parent)) = rest.split_once('.') {
+                let dotted = format!(".{parent}");
+                if let Some(t) = rules.get(&dotted) {
+                    return Some(t.clone());
+                }
+                rest = parent;
+            }
+        }
+
+        // 3. Default wildcard
+        rules.get("*").cloned()
+    }
+}

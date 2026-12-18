@@ -10,7 +10,7 @@ mod store;
 
 pub use error::QueueError;
 pub use fs_store::{FsQueue, FsQueueStore};
-pub use message::{EnqueueRequest, QueueStats, QueueStatus, QueuedMessage};
+pub use message::{DsnMetadata, EnqueueRequest, QueueStats, QueueStatus, QueuedMessage};
 pub use retry::RetryPolicy;
 pub use scheduler::{
     BounceHandler, DeliveryHandler, DeliveryOutcome, NoopBounceHandler, QueueScheduler,
@@ -170,5 +170,75 @@ mod tests {
             QueueStatus::Bounced
         );
         assert_eq!(bounce_counter.bounces.load(Ordering::SeqCst), 1);
+    }
+
+    struct DomainConcurrencyTracker {
+        slow_active: AtomicU32,
+        slow_peak: AtomicU32,
+        total_active: AtomicU32,
+        total_peak: AtomicU32,
+    }
+
+    #[async_trait]
+    impl DeliveryHandler for DomainConcurrencyTracker {
+        async fn deliver(&self, message: &QueuedMessage, _body: &[u8]) -> DeliveryOutcome {
+            let cur_total = self.total_active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.total_peak.fetch_max(cur_total, Ordering::SeqCst);
+
+            let is_slow = message
+                .recipients
+                .first()
+                .is_some_and(|r| r.ends_with("@slow.example"));
+            if is_slow {
+                let cur_slow = self.slow_active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.slow_peak.fetch_max(cur_slow, Ordering::SeqCst);
+            }
+
+            tokio::time::sleep(Duration::from_millis(60)).await;
+
+            if is_slow {
+                self.slow_active.fetch_sub(1, Ordering::SeqCst);
+            }
+            self.total_active.fetch_sub(1, Ordering::SeqCst);
+            DeliveryOutcome::Delivered
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduler_enforces_per_domain_concurrency_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsQueueStore::open(dir.path()).await.unwrap());
+        let tracker = Arc::new(DomainConcurrencyTracker {
+            slow_active: AtomicU32::new(0),
+            slow_peak: AtomicU32::new(0),
+            total_active: AtomicU32::new(0),
+            total_peak: AtomicU32::new(0),
+        });
+
+        for rcpt in ["a@slow.example", "b@slow.example", "c@fast.example"] {
+            store
+                .enqueue(EnqueueRequest {
+                    sender: "sender@example.com".to_string(),
+                    recipients: vec![rcpt.to_string()],
+                    body: b"Subject: Concurrency\r\n\r\nBody".to_vec(),
+                    client_ip: None,
+                    auth_user: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let sched = QueueScheduler::new(
+            Arc::clone(&store),
+            Arc::clone(&tracker),
+            RetryPolicy::default(),
+            Duration::from_millis(10),
+            4,
+        )
+        .with_max_per_domain_concurrency(1);
+
+        assert_eq!(sched.process_due_once().await.unwrap(), 3);
+        assert_eq!(tracker.slow_peak.load(Ordering::SeqCst), 1);
+        assert!(tracker.total_peak.load(Ordering::SeqCst) >= 2);
     }
 }

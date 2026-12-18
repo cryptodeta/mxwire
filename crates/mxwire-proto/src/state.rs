@@ -1,6 +1,6 @@
 use crate::{
     AuthMechanism, EnhancedStatusCode, EsmtpExtension, ForwardPath, MailParams, ProtoError,
-    ReversePath, SmtpCommand, SmtpReply,
+    RcptParams, ReversePath, SmtpCommand, SmtpReply,
 };
 
 /// Current phase of an SMTP server session.
@@ -11,6 +11,7 @@ pub enum SessionState {
     MailTransaction,
     Recipients,
     Data,
+    Bdat,
     Closed,
 }
 
@@ -19,6 +20,7 @@ pub enum SessionState {
 pub struct MailTransaction {
     pub reverse_path: ReversePath,
     pub forward_paths: Vec<ForwardPath>,
+    pub rcpt_params: Vec<RcptParams>,
     pub params: MailParams,
 }
 
@@ -65,6 +67,8 @@ pub enum TransitionAction {
     },
     /// Send `354` and stream RFC 5321 dot-stuffed message data until `<CRLF>.<CRLF>`.
     ReceiveData(SmtpReply),
+    /// Stream `size` raw binary octets for RFC 3030 `BDAT` chunk (deliver if `last` is true).
+    ReceiveBdat { size: u64, last: bool },
     /// Send `221` and close the connection.
     Close(SmtpReply),
 }
@@ -79,6 +83,7 @@ pub struct SmtpStateMachine {
     tls_active: bool,
     authenticated_user: Option<String>,
     transaction: Option<MailTransaction>,
+    bdat_bytes_received: u64,
 }
 
 impl SmtpStateMachine {
@@ -91,6 +96,7 @@ impl SmtpStateMachine {
             tls_active: implicit_tls,
             authenticated_user: None,
             transaction: None,
+            bdat_bytes_received: 0,
         }
     }
 
@@ -124,6 +130,7 @@ impl SmtpStateMachine {
             EsmtpExtension::Pipelining,
             EsmtpExtension::EightBitMime,
             EsmtpExtension::Size(self.config.max_message_size),
+            EsmtpExtension::Chunking,
             EsmtpExtension::SmtpUtf8,
             EsmtpExtension::Dsn,
             EsmtpExtension::EnhancedStatusCodes,
@@ -147,6 +154,7 @@ impl SmtpStateMachine {
         self.state = SessionState::Connected;
         self.client_domain = None;
         self.transaction = None;
+        self.bdat_bytes_received = 0;
     }
 
     /// Record a successful SASL authentication.
@@ -154,10 +162,16 @@ impl SmtpStateMachine {
         self.authenticated_user = Some(username);
     }
 
-    /// Complete the `DATA` phase and reset to `Greeted`, returning the finished transaction.
+    /// Complete the `DATA` or final `BDAT LAST` phase and reset to `Greeted`, returning the finished transaction.
     pub fn finish_data(&mut self) -> Option<MailTransaction> {
         self.state = SessionState::Greeted;
+        self.bdat_bytes_received = 0;
         self.transaction.take()
+    }
+
+    /// Return the configured maximum message size in bytes.
+    pub fn max_message_size(&self) -> u64 {
+        self.config.max_message_size
     }
 
     /// Process a single parsed SMTP command and produce the next action.
@@ -286,8 +300,10 @@ impl SmtpStateMachine {
                 self.transaction = Some(MailTransaction {
                     reverse_path: path,
                     forward_paths: Vec::new(),
+                    rcpt_params: Vec::new(),
                     params,
                 });
+                self.bdat_bytes_received = 0;
                 self.state = SessionState::MailTransaction;
                 TransitionAction::Reply(SmtpReply::with_enhanced(
                     250,
@@ -295,7 +311,7 @@ impl SmtpStateMachine {
                     "Sender OK",
                 ))
             }
-            SmtpCommand::RcptTo { path, params: _ } => {
+            SmtpCommand::RcptTo { path, params } => {
                 if !matches!(
                     self.state,
                     SessionState::MailTransaction | SessionState::Recipients
@@ -315,6 +331,7 @@ impl SmtpStateMachine {
                         ));
                     }
                     tx.forward_paths.push(path);
+                    tx.rcpt_params.push(params);
                     self.state = SessionState::Recipients;
                     TransitionAction::Reply(SmtpReply::with_enhanced(
                         250,
@@ -330,6 +347,13 @@ impl SmtpStateMachine {
                 }
             }
             SmtpCommand::Data => {
+                if self.state == SessionState::Bdat {
+                    return TransitionAction::Reply(SmtpReply::perm_fail(
+                        503,
+                        EnhancedStatusCode(5, 5, 1),
+                        "Cannot mix BDAT and DATA in the same transaction",
+                    ));
+                }
                 if self.state != SessionState::Recipients {
                     return TransitionAction::Reply(SmtpReply::perm_fail(
                         503,
@@ -340,8 +364,32 @@ impl SmtpStateMachine {
                 self.state = SessionState::Data;
                 TransitionAction::ReceiveData(SmtpReply::start_mail_input())
             }
+            SmtpCommand::Bdat { size, last } => {
+                if !matches!(self.state, SessionState::Recipients | SessionState::Bdat) {
+                    return TransitionAction::Reply(SmtpReply::perm_fail(
+                        503,
+                        EnhancedStatusCode(5, 5, 1),
+                        "Need RCPT command before BDAT",
+                    ));
+                }
+                let new_total = self.bdat_bytes_received.saturating_add(size);
+                if new_total > self.config.max_message_size {
+                    return TransitionAction::Reply(SmtpReply::perm_fail(
+                        552,
+                        EnhancedStatusCode(5, 3, 4),
+                        format!(
+                            "Message size {new_total} exceeds fixed maximum {}",
+                            self.config.max_message_size
+                        ),
+                    ));
+                }
+                self.bdat_bytes_received = new_total;
+                self.state = SessionState::Bdat;
+                TransitionAction::ReceiveBdat { size, last }
+            }
             SmtpCommand::Rset => {
                 self.transaction = None;
+                self.bdat_bytes_received = 0;
                 if self.state != SessionState::Connected {
                     self.state = SessionState::Greeted;
                 }

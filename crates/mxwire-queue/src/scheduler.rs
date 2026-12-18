@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -22,11 +23,16 @@ pub trait DeliveryHandler: Send + Sync + 'static {
     async fn deliver(&self, message: &QueuedMessage, body: &[u8]) -> DeliveryOutcome;
 }
 
-/// Pluggable hook invoked when a queued message permanently bounces (5xx or retry expiry),
-/// typically used to generate and enqueue an RFC 3464 DSN bounce message.
+/// Pluggable hook invoked on bounce, delay, or delivery to generate RFC 3464/3461 DSN reports.
 #[async_trait]
 pub trait BounceHandler: Send + Sync + 'static {
     async fn on_bounce(&self, message: &QueuedMessage, reason: &str);
+
+    /// Invoked when a message is deferred after a transient failure (for `NOTIFY=DELAY` DSNs).
+    async fn on_delay(&self, _message: &QueuedMessage, _reason: &str) {}
+
+    /// Invoked when a message is successfully delivered (for `NOTIFY=SUCCESS` DSNs).
+    async fn on_delivered(&self, _message: &QueuedMessage) {}
 }
 
 /// Default no-op bounce handler.
@@ -38,8 +44,8 @@ impl BounceHandler for NoopBounceHandler {
     async fn on_bounce(&self, _message: &QueuedMessage, _reason: &str) {}
 }
 
-/// Asynchronous mail queue worker with bounded concurrency, exponential backoff,
-/// and RFC 3464 DSN bounce callback support.
+/// Asynchronous mail queue worker with bounded global and per-destination-domain concurrency,
+/// exponential backoff, and RFC 3464/3461 DSN callback support.
 pub struct QueueScheduler<S: QueueStore + 'static, H: DeliveryHandler> {
     store: Arc<S>,
     handler: Arc<H>,
@@ -47,6 +53,8 @@ pub struct QueueScheduler<S: QueueStore + 'static, H: DeliveryHandler> {
     retry_policy: RetryPolicy,
     poll_interval: Duration,
     max_concurrency: usize,
+    max_per_domain_concurrency: usize,
+    domain_semaphores: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
 }
 
 impl<S: QueueStore + 'static, H: DeliveryHandler> std::fmt::Debug for QueueScheduler<S, H> {
@@ -55,6 +63,10 @@ impl<S: QueueStore + 'static, H: DeliveryHandler> std::fmt::Debug for QueueSched
             .field("retry_policy", &self.retry_policy)
             .field("poll_interval", &self.poll_interval)
             .field("max_concurrency", &self.max_concurrency)
+            .field(
+                "max_per_domain_concurrency",
+                &self.max_per_domain_concurrency,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -74,13 +86,34 @@ impl<S: QueueStore + 'static, H: DeliveryHandler> QueueScheduler<S, H> {
             retry_policy,
             poll_interval,
             max_concurrency: max_concurrency.max(1),
+            max_per_domain_concurrency: 5,
+            domain_semaphores: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Attach a `BounceHandler` to generate RFC 3464 DSN bounces on permanent failure or retry expiry.
+    /// Set the maximum concurrent deliveries allowed to any single destination domain
+    /// (analogous to Postfix `default_destination_concurrency_limit`).
+    pub fn with_max_per_domain_concurrency(mut self, limit: usize) -> Self {
+        self.max_per_domain_concurrency = limit.max(1);
+        self
+    }
+
+    /// Attach a `BounceHandler` to generate RFC 3464/3461 DSN reports.
     pub fn with_bounce_handler(mut self, bounce_handler: Arc<dyn BounceHandler>) -> Self {
         self.bounce_handler = bounce_handler;
         self
+    }
+
+    fn domain_semaphore(&self, domain: &str) -> Arc<Semaphore> {
+        let mut guard = self
+            .domain_semaphores
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            guard
+                .entry(domain.to_ascii_lowercase())
+                .or_insert_with(|| Arc::new(Semaphore::new(self.max_per_domain_concurrency))),
+        )
     }
 
     /// Process a single batch of due messages (useful for deterministic tests and CLI flushes).
@@ -92,20 +125,25 @@ impl<S: QueueStore + 'static, H: DeliveryHandler> QueueScheduler<S, H> {
             return Ok(0);
         }
 
-        let semaphore = Arc::new(Semaphore::new(self.max_concurrency));
+        let global_sem = Arc::new(Semaphore::new(self.max_concurrency));
         let mut tasks = Vec::with_capacity(count);
 
         for msg in due {
-            let Ok(permit) = semaphore.clone().acquire_owned().await else {
-                break;
-            };
+            let domain = primary_recipient_domain(&msg);
+            let domain_sem = self.domain_semaphore(&domain);
+            let global_sem_clone = Arc::clone(&global_sem);
             let store = Arc::clone(&self.store);
             let handler = Arc::clone(&self.handler);
             let bounce_handler = Arc::clone(&self.bounce_handler);
             let policy = self.retry_policy.clone();
 
             tasks.push(tokio::spawn(async move {
-                let _permit = permit;
+                let Ok(_domain_permit) = domain_sem.acquire_owned().await else {
+                    return;
+                };
+                let Ok(_global_permit) = global_sem_clone.acquire_owned().await else {
+                    return;
+                };
                 let id = msg.id;
                 let Ok(in_flight) = store.mark_in_flight(id).await else {
                     return;
@@ -120,7 +158,9 @@ impl<S: QueueStore + 'static, H: DeliveryHandler> QueueScheduler<S, H> {
                 match handler.deliver(&in_flight, &body).await {
                     DeliveryOutcome::Delivered => {
                         info!(queue_id = %id, "message delivered");
-                        let _ = store.mark_delivered(id).await;
+                        if let Ok(delivered) = store.mark_delivered(id).await {
+                            bounce_handler.on_delivered(&delivered).await;
+                        }
                     }
                     DeliveryOutcome::PermanentFailure(reason) => {
                         warn!(queue_id = %id, %reason, "permanent delivery failure; bouncing");
@@ -152,7 +192,11 @@ impl<S: QueueStore + 'static, H: DeliveryHandler> QueueScheduler<S, H> {
                                 %reason,
                                 "transient failure; deferring message"
                             );
-                            let _ = store.mark_deferred(id, next_at, reason).await;
+                            if let Ok(deferred) =
+                                store.mark_deferred(id, next_at, reason.clone()).await
+                            {
+                                bounce_handler.on_delay(&deferred, &reason).await;
+                            }
                         }
                     }
                 }
@@ -193,4 +237,11 @@ impl<S: QueueStore + 'static, H: DeliveryHandler> QueueScheduler<S, H> {
             }
         }
     }
+}
+
+fn primary_recipient_domain(msg: &QueuedMessage) -> String {
+    msg.recipients
+        .first()
+        .and_then(|r| r.rsplit_once('@').map(|(_, d)| d.to_ascii_lowercase()))
+        .unwrap_or_else(|| "_local".to_string())
 }

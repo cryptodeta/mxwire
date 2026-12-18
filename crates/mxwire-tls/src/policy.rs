@@ -1,7 +1,9 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::{MtaStsCache, MtaStsPolicy, StsMode, TlsError, TlsaRecord};
+use crate::{
+    DnssecStatus, MtaStsCache, MtaStsPolicy, StsMode, TlsError, TlsaLookupResult, TlsaRecord,
+};
 
 /// Outbound SMTP TLS security level (modeled after Postfix + postfix-tlspol).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,8 +46,23 @@ pub struct EffectiveTlsPolicy {
 /// Pluggable async lookup backend for DANE TLSA and MTA-STS policy resolution.
 #[async_trait]
 pub trait TlsPolicyResolver: Send + Sync {
-    /// Resolve DNSSEC-validated DANE TLSA records for `mx_host:port`.
+    /// Resolve DANE TLSA records for `mx_host:port`.
     async fn lookup_tlsa(&self, mx_host: &str, port: u16) -> Result<Vec<TlsaRecord>, TlsError>;
+
+    /// Resolve DNSSEC-validated DANE TLSA records along with their DNSSEC status (RFC 7672 §2.1.1).
+    async fn lookup_tlsa_validated(
+        &self,
+        mx_host: &str,
+        port: u16,
+    ) -> Result<TlsaLookupResult, TlsError> {
+        let records = self.lookup_tlsa(mx_host, port).await?;
+        let status = if records.is_empty() {
+            DnssecStatus::Insecure
+        } else {
+            DnssecStatus::Authenticated
+        };
+        Ok(TlsaLookupResult { status, records })
+    }
 
     /// Resolve an MTA-STS policy for `domain`, if published.
     async fn lookup_mta_sts(
@@ -88,16 +105,36 @@ impl PolicyEngine {
     ) -> Result<EffectiveTlsPolicy, TlsError> {
         let domain_lc = domain.to_ascii_lowercase();
 
-        // 1. DANE takes precedence over MTA-STS (RFC 8461 §2 / postfix-tlspol parity).
-        let tlsa = resolver.lookup_tlsa(mx_host, port).await?;
-        if !tlsa.is_empty() {
-            return Ok(EffectiveTlsPolicy {
-                domain: domain_lc,
-                level: TlsSecurityLevel::DaneOnly,
-                require_tls: true,
-                verify_cert: true,
-                source: TlsPolicySource::Dane(tlsa),
-            });
+        // 1. DANE takes precedence over MTA-STS (RFC 8461 §2 / RFC 7672 §2.1.1).
+        let tlsa_res = resolver.lookup_tlsa_validated(mx_host, port).await?;
+        match tlsa_res.status {
+            DnssecStatus::Bogus => {
+                return Err(TlsError::PolicyViolation {
+                    domain: domain_lc,
+                    reason: format!(
+                        "DNSSEC validation failed (Bogus) for TLSA records of {mx_host}:{port}"
+                    ),
+                });
+            }
+            DnssecStatus::Authenticated if !tlsa_res.records.is_empty() => {
+                return Ok(EffectiveTlsPolicy {
+                    domain: domain_lc,
+                    level: TlsSecurityLevel::DaneOnly,
+                    require_tls: true,
+                    verify_cert: true,
+                    source: TlsPolicySource::Dane(tlsa_res.records),
+                });
+            }
+            DnssecStatus::Insecure | DnssecStatus::Authenticated => {
+                if self.default_level == TlsSecurityLevel::DaneOnly {
+                    return Err(TlsError::PolicyViolation {
+                        domain: domain_lc,
+                        reason: format!(
+                            "DANE-only policy requires DNSSEC-authenticated TLSA records for {mx_host}:{port}"
+                        ),
+                    });
+                }
+            }
         }
 
         // 2. Check cached or fresh MTA-STS policy.
