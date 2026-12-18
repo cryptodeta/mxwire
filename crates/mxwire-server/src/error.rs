@@ -17,4 +17,7 @@ pub enum ServerError {
 
     #[error("hook error: {0}")]
     Hook(String),
+
+    #[error("internal server error: {0}")]
+    Internal(String),
 }

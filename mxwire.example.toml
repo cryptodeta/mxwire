@@ -1,53 +1,101 @@
-# mxwire standalone MTA configuration
-# Copy to mxwire.toml and customize for your domain.
-
 [server]
 hostname = "mail.example.com"
-max_message_size = 26214400 # 25 MiB
+max_message_size = 26214400
 max_recipients = 100
 max_connections = 512
 max_connections_per_ip = 32
 session_timeout_secs = 300
 command_timeout_secs = 60
+max_line_len = 16384
 
-# Optional TLS certificate & private key (PEM) for STARTTLS and SMTPS (465)
-# [tls]
-# cert_path = "/etc/mxwire/tls/fullchain.pem"
-# key_path = "/etc/mxwire/tls/privkey.pem"
+[tls]
+cert_path = "/etc/mxwire/tls/fullchain.pem"
+key_path = "/etc/mxwire/tls/privkey.pem"
 
+# Port 25 — Inbound MTA with opportunistic STARTTLS
 [[listeners]]
 bind = "0.0.0.0:25"
-mode = "starttls"
+mode = "start_tls"
 require_auth = false
+require_tls_for_auth = true
 
+# Port 587 — Authenticated Submission (AUTH enforced over STARTTLS)
 [[listeners]]
 bind = "0.0.0.0:587"
-mode = "starttls"
+mode = "start_tls"
 require_auth = true
+require_tls_for_auth = true
 
-# [[listeners]]
-# bind = "0.0.0.0:465"
-# mode = "implicit_tls"
-# require_auth = true
+# Port 465 — Implicit TLS (SMTPS) Authenticated Submission
+[[listeners]]
+bind = "0.0.0.0:465"
+mode = "implicit_tls"
+require_auth = true
+require_tls_for_auth = true
 
 [queue]
 data_dir = "./var/queue"
 poll_interval_secs = 5
 max_concurrency = 16
 initial_retry_secs = 60
-max_retry_secs = 14400
+max_retry_secs = 3600
 backoff_multiplier = 2.0
-max_age_secs = 432000 # 5 days
+max_age_secs = 432000
 max_attempts = 20
 
 [outbound]
 ehlo_domain = "mail.example.com"
 connect_timeout_secs = 30
 command_timeout_secs = 60
-# Default TLS policy for outbound delivery: "may", "encrypt", "mta_sts", "dane"
 tls_level = "mta_sts"
-# Optional smarthost relay (host:port)
-# relay_host = "relay.example.net:587"
+# Optional global smarthost:
+# relay_host = "smtp.relay.example.net:587"
+
+# Optional Mailcow-style sender-dependent relayhosts:
+# [[outbound.sender_relays]]
+# sender = "@marketing.example.com"
+# host = "smtp.sendgrid.net"
+# port = 465
+# username = "apikey"
+# password = "secret"
+# implicit_tls = true
+
+# Optional LMTP local delivery to dovecrate:
+# [lmtp]
+# target_addr = "127.0.0.1:24"
+# local_domains = ["example.com"]
+
+# Optional PostgreSQL Mailcow-parity mailboxes + app_passwords auth:
+# [auth]
+# database_url = "postgres://mailox:secret@127.0.0.1:5432/mailox"
+
+# Optional virtual domain, alias, and catch-all routing:
+# [routing]
+# virtual_domains = ["example.com"]
+# mailboxes = ["alice@example.com", "bob@example.com"]
+# allow_authenticated_relay = true
+# [routing.aliases]
+# "team@example.com" = ["alice@example.com", "bob@example.com"]
+# [routing.catch_alls]
+# "example.com" = ["alice@example.com"]
+
+# Optional mxshield anti-spam HTTP filter hook:
+# [mxshield]
+# base_url = "http://127.0.0.1:8081"
+# timeout_secs = 10
+# fail_open = true
+
+# Optional outbound DKIM signing (ed25519 or rsa):
+# [dkim]
+# domain = "example.com"
+# selector = "mail"
+# algorithm = "ed25519"
+# key_path = "/etc/mxwire/dkim/mail.key"
+
+[rate_limit]
+window_secs = 60
+max_messages_per_ip = 120
+max_messages_per_user = 60
 
 [logging]
 level = "info"

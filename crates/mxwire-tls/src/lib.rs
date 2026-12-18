@@ -4,14 +4,20 @@
 mod config;
 mod dane;
 mod error;
+mod fetcher;
 mod mta_sts;
 mod policy;
 
 pub use config::{
-    build_client_config, build_server_config_from_files, build_server_config_from_pem,
+    build_client_config, build_client_config_with_roots, build_dane_client_config,
+    build_opportunistic_client_config, build_server_config_from_files,
+    build_server_config_from_pem,
 };
-pub use dane::{CertUsage, MatchingType, Selector, TlsaRecord};
+pub use dane::{
+    extract_selected_bytes, verify_dane_chain, CertUsage, MatchingType, Selector, TlsaRecord,
+};
 pub use error::TlsError;
+pub use fetcher::{HickoryTlsPolicyResolver, MtaStsFetcher};
 pub use mta_sts::{CachedStsPolicy, MtaStsCache, MtaStsPolicy, StsDnsRecord, StsMode};
 pub use policy::{
     EffectiveTlsPolicy, PolicyEngine, TlsPolicyResolver, TlsPolicySource, TlsSecurityLevel,
@@ -161,5 +167,61 @@ max_age: 3600
         let key_pem = cert.key_pair.serialize_pem();
         let _server =
             build_server_config_from_pem(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn dane_tlsa_spki_3_1_1_and_3_1_2_and_2_1_1_against_real_x509() {
+        let leaf = rcgen::generate_simple_self_signed(vec!["mx.example.com".to_string()]).unwrap();
+        let leaf_der = leaf.cert.der();
+
+        let rec_311 = TlsaRecord::from_cert_der(
+            leaf_der.as_ref(),
+            CertUsage::DaneEe,
+            Selector::Spki,
+            MatchingType::Sha256,
+        )
+        .unwrap();
+        assert!(rec_311.matches_cert_der(leaf_der.as_ref()).unwrap());
+
+        let rec_312 = TlsaRecord::from_cert_der(
+            leaf_der.as_ref(),
+            CertUsage::DaneEe,
+            Selector::Spki,
+            MatchingType::Sha512,
+        )
+        .unwrap();
+        assert!(rec_312.matches_cert_der(leaf_der.as_ref()).unwrap());
+
+        let ca = rcgen::generate_simple_self_signed(vec!["ca.example.com".to_string()]).unwrap();
+        let ca_der = ca.cert.der();
+        let rec_211 = TlsaRecord::from_cert_der(
+            ca_der.as_ref(),
+            CertUsage::DaneTa,
+            Selector::Spki,
+            MatchingType::Sha256,
+        )
+        .unwrap();
+
+        let chain = vec![leaf_der.clone(), ca_der.clone()];
+        assert!(verify_dane_chain(std::slice::from_ref(&rec_311), &chain).unwrap());
+        assert!(verify_dane_chain(&[rec_312], &chain).unwrap());
+        assert!(verify_dane_chain(&[rec_211], &chain).unwrap());
+
+        // Different cert must not match 3 1 1 of leaf
+        assert!(!verify_dane_chain(&[rec_311], std::slice::from_ref(ca_der)).unwrap());
+    }
+
+    #[test]
+    fn build_dane_and_opportunistic_client_configs() {
+        let leaf = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let rec = TlsaRecord::from_cert_der(
+            leaf.cert.der().as_ref(),
+            CertUsage::DaneEe,
+            Selector::Spki,
+            MatchingType::Sha256,
+        )
+        .unwrap();
+        assert!(build_dane_client_config(vec![rec]).is_ok());
+        assert!(build_opportunistic_client_config().is_ok());
     }
 }

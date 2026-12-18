@@ -12,6 +12,15 @@ pub enum TlsError {
     #[error("invalid DANE TLSA record: {0}")]
     InvalidTlsaRecord(String),
 
+    #[error("X.509 certificate parse error: {0}")]
+    X509Parse(String),
+
+    #[error("HTTPS policy fetch error: {0}")]
+    HttpFetch(String),
+
+    #[error("DNS lookup error: {0}")]
+    Dns(String),
+
     #[error("TLS configuration error: {0}")]
     Config(String),
 

@@ -2,6 +2,12 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
+use rsa::pkcs1v15::{SigningKey as RsaSigningKey, VerifyingKey as RsaVerifyingKey};
+use rsa::pkcs8::{
+    DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey, LineEnding,
+};
+use rsa::signature::{RandomizedSigner, SignatureEncoding};
+use rsa::{RsaPrivateKey, RsaPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -63,6 +69,79 @@ impl DkimKeyPair {
     }
 }
 
+/// RSA-SHA256 DKIM key pair (RFC 6376 `rsa-sha256`).
+#[derive(Debug, Clone)]
+pub struct RsaDkimKeyPair {
+    private_key: RsaPrivateKey,
+}
+
+impl RsaDkimKeyPair {
+    /// Generate a fresh RSA DKIM key pair (recommended 2048 bits for production).
+    pub fn generate(bits: usize) -> Result<Self, AuthError> {
+        let private_key = RsaPrivateKey::new(&mut OsRng, bits)
+            .map_err(|e| AuthError::InvalidDkim(format!("RSA keygen failed: {e}")))?;
+        Ok(Self { private_key })
+    }
+
+    /// Load an RSA private key from PKCS#8 PEM.
+    pub fn from_pkcs8_pem(pem: &str) -> Result<Self, AuthError> {
+        let private_key = RsaPrivateKey::from_pkcs8_pem(pem)
+            .map_err(|e| AuthError::InvalidDkim(format!("invalid RSA PKCS#8 PEM: {e}")))?;
+        Ok(Self { private_key })
+    }
+
+    /// Export the private key as PKCS#8 PEM.
+    pub fn to_pkcs8_pem(&self) -> Result<String, AuthError> {
+        self.private_key
+            .to_pkcs8_pem(LineEnding::LF)
+            .map(|z| z.to_string())
+            .map_err(|e| AuthError::InvalidDkim(format!("RSA PEM export failed: {e}")))
+    }
+
+    /// Base64-encoded SubjectPublicKeyInfo (DER) for the DNS `p=` tag.
+    pub fn public_base64(&self) -> Result<String, AuthError> {
+        let spki = self
+            .private_key
+            .to_public_key()
+            .to_public_key_der()
+            .map_err(|e| AuthError::InvalidDkim(format!("RSA SPKI export failed: {e}")))?;
+        Ok(B64.encode(spki.as_bytes()))
+    }
+
+    /// Format the DNS TXT record value for `<selector>._domainkey.<domain>`.
+    pub fn dns_txt_record(&self) -> Result<String, AuthError> {
+        Ok(format!("v=DKIM1; k=rsa; p={}", self.public_base64()?))
+    }
+}
+
+/// Unified DKIM signing key supporting both `ed25519-sha256` and `rsa-sha256`.
+#[derive(Debug, Clone)]
+pub enum DkimSigningKey {
+    Ed25519(DkimKeyPair),
+    Rsa(RsaDkimKeyPair),
+}
+
+impl From<DkimKeyPair> for DkimSigningKey {
+    fn from(k: DkimKeyPair) -> Self {
+        Self::Ed25519(k)
+    }
+}
+
+impl From<RsaDkimKeyPair> for DkimSigningKey {
+    fn from(k: RsaDkimKeyPair) -> Self {
+        Self::Rsa(k)
+    }
+}
+
+impl DkimSigningKey {
+    pub fn algorithm_name(&self) -> &'static str {
+        match self {
+            Self::Ed25519(_) => "ed25519-sha256",
+            Self::Rsa(_) => "rsa-sha256",
+        }
+    }
+}
+
 /// Outcome of DKIM signature verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DkimResult {
@@ -73,17 +152,22 @@ pub enum DkimResult {
     PermError(String),
 }
 
-/// RFC 6376 / RFC 8463 DKIM signer using `ed25519-sha256`.
+/// RFC 6376 / RFC 8463 DKIM signer supporting `ed25519-sha256` and `rsa-sha256`
+/// with `relaxed/relaxed` canonicalization.
 #[derive(Debug, Clone)]
 pub struct DkimSigner {
     pub domain: String,
     pub selector: String,
     pub headers: Vec<String>,
-    pub key: DkimKeyPair,
+    pub key: DkimSigningKey,
 }
 
 impl DkimSigner {
-    pub fn new(domain: impl Into<String>, selector: impl Into<String>, key: DkimKeyPair) -> Self {
+    pub fn new(
+        domain: impl Into<String>,
+        selector: impl Into<String>,
+        key: impl Into<DkimSigningKey>,
+    ) -> Self {
         Self {
             domain: domain.into().to_ascii_lowercase(),
             selector: selector.into(),
@@ -94,7 +178,7 @@ impl DkimSigner {
                 "date".to_string(),
                 "message-id".to_string(),
             ],
-            key,
+            key: key.into(),
         }
     }
 
@@ -129,8 +213,9 @@ impl DkimSigner {
         }
 
         let header_list = signed_names.join(":");
+        let alg = self.key.algorithm_name();
         let dkim_value_without_b = format!(
-            "v=1; a=ed25519-sha256; c=relaxed/relaxed; d={}; s={}; h={}; bh={}; b=",
+            "v=1; a={alg}; c=relaxed/relaxed; d={}; s={}; h={}; bh={}; b=",
             self.domain, self.selector, header_list, body_hash
         );
 
@@ -138,16 +223,37 @@ impl DkimSigner {
             canonicalize_header_relaxed("dkim-signature", &dkim_value_without_b).as_bytes(),
         );
 
-        // RFC 8463 §3.3: Ed25519 signs the SHA-256 hash of the canonicalized header input.
-        let header_digest = Sha256::digest(&signing_input);
-        let sig = self.key.signing_key.sign(&header_digest);
-        let sig_b64 = B64.encode(sig.to_bytes());
+        let sig_b64 = match &self.key {
+            DkimSigningKey::Ed25519(kp) => {
+                // RFC 8463 §3.3: Ed25519 signs the SHA-256 hash of the canonicalized header input.
+                let header_digest = Sha256::digest(&signing_input);
+                let sig = kp.signing_key.sign(&header_digest);
+                B64.encode(sig.to_bytes())
+            }
+            DkimSigningKey::Rsa(kp) => {
+                // RFC 6376 §3.3.2: RSASSA-PKCS1-v1_5 with SHA-256 over the canonicalized header input.
+                let signing_key = RsaSigningKey::<Sha256>::new(kp.private_key.clone());
+                let sig = signing_key.sign_with_rng(&mut OsRng, &signing_input);
+                B64.encode(sig.to_bytes())
+            }
+        };
 
         Ok(format!("DKIM-Signature: {dkim_value_without_b}{sig_b64}"))
+    }
+
+    /// Sign `raw_message` and return a new buffer with the `DKIM-Signature` header prepended.
+    pub fn sign_message(&self, raw_message: &[u8]) -> Result<Vec<u8>, AuthError> {
+        let sig_header = self.sign(raw_message)?;
+        let mut out = Vec::with_capacity(sig_header.len() + 2 + raw_message.len());
+        out.extend_from_slice(sig_header.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(raw_message);
+        Ok(out)
     }
 }
 
 /// Verify the `DKIM-Signature` header in an RFC 5322 message using `DnsResolver`.
+/// Supports both `ed25519-sha256` and `rsa-sha256`.
 pub async fn verify_dkim<R: DnsResolver>(resolver: &R, raw_message: &[u8]) -> DkimResult {
     let (headers_raw, body_raw) = split_headers_and_body(raw_message);
     let parsed_headers = parse_headers(headers_raw);
@@ -160,6 +266,10 @@ pub async fn verify_dkim<R: DnsResolver>(resolver: &R, raw_message: &[u8]) -> Dk
     };
 
     let tags = parse_tag_list(sig_val);
+    let alg = tags
+        .get("a")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
     let Some(domain) = tags.get("d").map(|s| s.to_ascii_lowercase()) else {
         return DkimResult::PermError("missing d= tag".to_string());
     };
@@ -201,12 +311,6 @@ pub async fn verify_dkim<R: DnsResolver>(resolver: &R, raw_message: &[u8]) -> Dk
     let Ok(pk_bytes) = B64.decode(p_val.replace(char::is_whitespace, "")) else {
         return DkimResult::PermError("invalid base64 in p=".to_string());
     };
-    let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
-        return DkimResult::PermError("invalid Ed25519 public key length".to_string());
-    };
-    let Ok(verifying_key) = VerifyingKey::from_bytes(&pk_arr) else {
-        return DkimResult::PermError("malformed Ed25519 public key".to_string());
-    };
 
     // Reconstruct signing input
     let mut signing_input = Vec::new();
@@ -231,19 +335,47 @@ pub async fn verify_dkim<R: DnsResolver>(resolver: &R, raw_message: &[u8]) -> Dk
             reason: "invalid base64 signature".to_string(),
         };
     };
-    let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
-        return DkimResult::Fail {
-            reason: "invalid Ed25519 signature length".to_string(),
-        };
-    };
-    let sig = Signature::from_bytes(&sig_arr);
-    let digest = Sha256::digest(&signing_input);
 
-    match verifying_key.verify(&digest, &sig) {
-        Ok(()) => DkimResult::Pass { domain, selector },
-        Err(_) => DkimResult::Fail {
-            reason: "cryptographic signature verification failed".to_string(),
-        },
+    match alg.as_str() {
+        "ed25519-sha256" => {
+            let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
+                return DkimResult::PermError("invalid Ed25519 public key length".to_string());
+            };
+            let Ok(verifying_key) = VerifyingKey::from_bytes(&pk_arr) else {
+                return DkimResult::PermError("malformed Ed25519 public key".to_string());
+            };
+            let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
+                return DkimResult::Fail {
+                    reason: "invalid Ed25519 signature length".to_string(),
+                };
+            };
+            let sig = Signature::from_bytes(&sig_arr);
+            let digest = Sha256::digest(&signing_input);
+            match verifying_key.verify(&digest, &sig) {
+                Ok(()) => DkimResult::Pass { domain, selector },
+                Err(_) => DkimResult::Fail {
+                    reason: "cryptographic signature verification failed".to_string(),
+                },
+            }
+        }
+        "rsa-sha256" => {
+            let Ok(pub_key) = RsaPublicKey::from_public_key_der(&pk_bytes) else {
+                return DkimResult::PermError("malformed RSA SPKI public key".to_string());
+            };
+            let verifying_key = RsaVerifyingKey::<Sha256>::new(pub_key);
+            let Ok(sig) = rsa::pkcs1v15::Signature::try_from(sig_bytes.as_slice()) else {
+                return DkimResult::Fail {
+                    reason: "invalid RSA signature length".to_string(),
+                };
+            };
+            match verifying_key.verify(&signing_input, &sig) {
+                Ok(()) => DkimResult::Pass { domain, selector },
+                Err(_) => DkimResult::Fail {
+                    reason: "RSA signature verification failed".to_string(),
+                },
+            }
+        }
+        other => DkimResult::PermError(format!("unsupported DKIM algorithm '{other}'")),
     }
 }
 

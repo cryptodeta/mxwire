@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-/// Errors returned by the outbound SMTP delivery client.
+/// Errors produced by outbound SMTP/LMTP delivery and MX resolution.
 #[derive(Debug, Error)]
 pub enum ClientError {
     #[error("network I/O error: {0}")]
@@ -9,21 +9,24 @@ pub enum ClientError {
     #[error("connection or command timed out")]
     Timeout,
 
-    #[error("SMTP protocol error: {0}")]
-    Protocol(#[from] mxwire_proto::ProtoError),
+    #[error("no MX or A/AAAA targets found for domain {0}")]
+    NoMxTargets(String),
+
+    #[error("DNS resolution error for {domain}: {reason}")]
+    Dns { domain: String, reason: String },
 
     #[error("TLS error: {0}")]
     Tls(#[from] mxwire_tls::TlsError),
 
-    #[error("TLS handshake failed: {0}")]
-    TlsHandshake(String),
+    #[error("DKIM signing error: {0}")]
+    Dkim(#[from] mxwire_auth::AuthError),
 
-    #[error("no MX targets found for domain '{0}'")]
-    NoMxTargets(String),
+    #[error("protocol error: {0}")]
+    Protocol(String),
 
-    #[error("transient SMTP failure ({code}): {message}")]
-    TransientSmtp { code: u16, message: String },
+    #[error("transient remote failure ({code}): {message}")]
+    TransientRemote { code: u16, message: String },
 
-    #[error("permanent SMTP failure ({code}): {message}")]
-    PermanentSmtp { code: u16, message: String },
+    #[error("permanent remote failure ({code}): {message}")]
+    PermanentRemote { code: u16, message: String },
 }

@@ -40,6 +40,22 @@ pub trait QueueStore: Send + Sync {
     /// Mark a message as permanently bounced.
     async fn mark_bounced(&self, id: Uuid, reason: String) -> Result<QueuedMessage, QueueError>;
 
+    /// Place a message on administrative hold.
+    async fn mark_held(
+        &self,
+        id: Uuid,
+        reason: Option<String>,
+    ) -> Result<QueuedMessage, QueueError>;
+
+    /// Release a held message back to `Active` for immediate delivery.
+    async fn release_held(&self, id: Uuid) -> Result<QueuedMessage, QueueError>;
+
+    /// Mark a message as corrupt (e.g. missing body or unrecoverable payload).
+    async fn mark_corrupt(&self, id: Uuid, reason: String) -> Result<QueuedMessage, QueueError>;
+
+    /// Flush all `Deferred` messages to `Active` with `next_attempt_at = now`.
+    async fn flush_deferred(&self) -> Result<usize, QueueError>;
+
     /// Delete a message's metadata and body from the queue.
     async fn delete(&self, id: Uuid) -> Result<(), QueueError>;
 

@@ -18,6 +18,8 @@ pub enum QueueStatus {
     Bounced,
     /// Administratively held from delivery.
     Held,
+    /// Corrupt metadata or missing/unreadable message body.
+    Corrupt,
 }
 
 /// Envelope metadata for a queued email message.
@@ -57,5 +59,6 @@ pub struct QueueStats {
     pub delivered: usize,
     pub bounced: usize,
     pub held: usize,
+    pub corrupt: usize,
     pub total_bytes: u64,
 }

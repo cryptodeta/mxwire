@@ -33,3 +33,19 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --all-targets
+
+  security:
+    name: Cargo Audit & Deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Security audit (cargo-audit)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Supply-chain policy check (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans sources

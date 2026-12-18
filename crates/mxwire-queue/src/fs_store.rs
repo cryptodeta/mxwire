@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::{EnqueueRequest, QueueError, QueueStats, QueueStatus, QueueStore, QueuedMessage};
@@ -13,11 +14,15 @@ use crate::{EnqueueRequest, QueueError, QueueStats, QueueStatus, QueueStore, Que
 /// Layout:
 /// - `<root>/meta/<uuid>.json` — envelope metadata (written atomically via tmp + fsync + rename)
 /// - `<root>/body/<uuid>.eml`  — raw RFC 5322 message payload (written atomically)
+/// - `<root>/corrupt/`         — quarantined unparseable metadata files
 /// - `<root>/tmp/`             — staging directory on the same filesystem for atomic renames
 #[derive(Debug, Clone)]
 pub struct FsQueueStore {
     root: PathBuf,
 }
+
+/// Alias for `FsQueueStore`.
+pub type FsQueue = FsQueueStore;
 
 impl FsQueueStore {
     /// Open or initialize a filesystem queue store at `root`.
@@ -25,6 +30,7 @@ impl FsQueueStore {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(root.join("meta")).await?;
         fs::create_dir_all(root.join("body")).await?;
+        fs::create_dir_all(root.join("corrupt")).await?;
         fs::create_dir_all(root.join("tmp")).await?;
         Ok(Self { root })
     }
@@ -168,6 +174,55 @@ impl QueueStore for FsQueueStore {
         Ok(msg)
     }
 
+    async fn mark_held(
+        &self,
+        id: Uuid,
+        reason: Option<String>,
+    ) -> Result<QueuedMessage, QueueError> {
+        let mut msg = self.get_metadata(id).await?;
+        msg.status = QueueStatus::Held;
+        if reason.is_some() {
+            msg.last_error = reason;
+        }
+        msg.updated_at = Utc::now();
+        self.write_meta(&msg).await?;
+        Ok(msg)
+    }
+
+    async fn release_held(&self, id: Uuid) -> Result<QueuedMessage, QueueError> {
+        let mut msg = self.get_metadata(id).await?;
+        let now = Utc::now();
+        msg.status = QueueStatus::Active;
+        msg.next_attempt_at = now;
+        msg.updated_at = now;
+        self.write_meta(&msg).await?;
+        Ok(msg)
+    }
+
+    async fn mark_corrupt(&self, id: Uuid, reason: String) -> Result<QueuedMessage, QueueError> {
+        let mut msg = self.get_metadata(id).await?;
+        msg.status = QueueStatus::Corrupt;
+        msg.last_error = Some(reason);
+        msg.updated_at = Utc::now();
+        self.write_meta(&msg).await?;
+        Ok(msg)
+    }
+
+    async fn flush_deferred(&self) -> Result<usize, QueueError> {
+        let now = Utc::now();
+        let mut flushed = 0;
+        for mut msg in self.list().await? {
+            if msg.status == QueueStatus::Deferred {
+                msg.status = QueueStatus::Active;
+                msg.next_attempt_at = now;
+                msg.updated_at = now;
+                self.write_meta(&msg).await?;
+                flushed += 1;
+            }
+        }
+        Ok(flushed)
+    }
+
     async fn delete(&self, id: Uuid) -> Result<(), QueueError> {
         let meta = self.meta_path(id);
         let body = self.body_path(id);
@@ -189,8 +244,15 @@ impl QueueStore for FsQueueStore {
                 continue;
             }
             let bytes = fs::read(&path).await?;
-            let msg: QueuedMessage = serde_json::from_slice(&bytes)?;
-            out.push(msg);
+            match serde_json::from_slice::<QueuedMessage>(&bytes) {
+                Ok(msg) => out.push(msg),
+                Err(e) => {
+                    warn!(path = %path.display(), error = %e, "quarantining corrupt queue metadata");
+                    if let Some(fname) = path.file_name() {
+                        let _ = fs::rename(&path, self.root.join("corrupt").join(fname)).await;
+                    }
+                }
+            }
         }
         out.sort_by_key(|m| m.created_at);
         Ok(out)
@@ -207,6 +269,7 @@ impl QueueStore for FsQueueStore {
                 QueueStatus::Delivered => stats.delivered += 1,
                 QueueStatus::Bounced => stats.bounced += 1,
                 QueueStatus::Held => stats.held += 1,
+                QueueStatus::Corrupt => stats.corrupt += 1,
             }
         }
         Ok(stats)

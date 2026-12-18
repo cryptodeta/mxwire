@@ -1,12 +1,17 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use anyhow::{bail, Context, Result};
 use mxwire_queue::RetryPolicy;
-use mxwire_server::{ConnectionLimits, ListenerConfig, ListenerMode, ServerConfig};
+use mxwire_server::{
+    ConnectionLimits, ListenerConfig, ListenerMode, RateLimitConfig, ServerConfig,
+};
 use mxwire_tls::TlsSecurityLevel;
 use serde::Deserialize;
 
+/// Root TOML configuration for the standalone `mxwire` MTA daemon.
 #[derive(Debug, Clone, Deserialize)]
 pub struct MxwireConfig {
     pub server: ServerSection,
@@ -14,6 +19,18 @@ pub struct MxwireConfig {
     pub listeners: Vec<ListenerSection>,
     pub queue: QueueSection,
     pub outbound: OutboundSection,
+    #[serde(default)]
+    pub lmtp: Option<LmtpSection>,
+    #[serde(default)]
+    pub auth: Option<AuthSection>,
+    #[serde(default)]
+    pub routing: Option<RoutingSection>,
+    #[serde(default)]
+    pub mxshield: Option<MxShieldSection>,
+    #[serde(default)]
+    pub dkim: Option<DkimSection>,
+    #[serde(default)]
+    pub rate_limit: Option<RateLimitSection>,
     #[serde(default)]
     pub logging: LoggingSection,
 }
@@ -27,6 +44,12 @@ pub struct ServerSection {
     pub max_connections_per_ip: usize,
     pub session_timeout_secs: u64,
     pub command_timeout_secs: u64,
+    #[serde(default = "default_max_line_len")]
+    pub max_line_len: usize,
+}
+
+fn default_max_line_len() -> usize {
+    16 * 1024
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -41,6 +64,8 @@ pub struct ListenerSection {
     pub mode: ListenerMode,
     #[serde(default)]
     pub require_auth: bool,
+    #[serde(default)]
+    pub require_tls_for_auth: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -62,6 +87,87 @@ pub struct OutboundSection {
     pub command_timeout_secs: u64,
     pub tls_level: TlsSecurityLevel,
     pub relay_host: Option<String>,
+    #[serde(default)]
+    pub sender_relays: Vec<SenderRelaySection>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SenderRelaySection {
+    /// Exact sender (`alice@example.com`) or domain (`@example.com`).
+    pub sender: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub implicit_tls: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LmtpSection {
+    /// Target LMTP socket address (e.g. `127.0.0.1:24` for `dovecrate`).
+    pub target_addr: String,
+    /// Local domains delivered via LMTP instead of outbound MX.
+    #[serde(default)]
+    pub local_domains: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthSection {
+    /// Optional PostgreSQL connection URL for Mailcow-parity `mailboxes` + `app_passwords`.
+    pub database_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RoutingSection {
+    #[serde(default)]
+    pub virtual_domains: Vec<String>,
+    #[serde(default)]
+    pub mailboxes: Vec<String>,
+    #[serde(default)]
+    pub aliases: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub catch_alls: HashMap<String, Vec<String>>,
+    #[serde(default = "default_true")]
+    pub allow_authenticated_relay: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MxShieldSection {
+    pub base_url: String,
+    #[serde(default = "default_mxshield_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub fail_open: bool,
+    #[serde(default)]
+    pub api_token: Option<String>,
+}
+
+fn default_mxshield_timeout() -> u64 {
+    10
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DkimSection {
+    pub domain: String,
+    pub selector: String,
+    /// `ed25519` or `rsa`.
+    pub algorithm: String,
+    /// Path to key file (base64 seed for Ed25519, PKCS#8 PEM for RSA).
+    pub key_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RateLimitSection {
+    pub window_secs: u64,
+    pub max_messages_per_ip: usize,
+    pub max_messages_per_user: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -78,10 +184,50 @@ impl Default for LoggingSection {
 }
 
 impl MxwireConfig {
-    pub fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
-        let content = std::fs::read_to_string(path)?;
-        let cfg: Self = toml::from_str(&content)?;
+    /// Load and validate configuration from a TOML file on disk.
+    pub fn load(path: &Path) -> Result<Self> {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read config file {}", path.display()))?;
+        let cfg: Self = toml::from_str(&content)
+            .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
+        cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Validate configuration invariants at startup before binding sockets.
+    pub fn validate(&self) -> Result<()> {
+        if self.server.hostname.trim().is_empty() {
+            bail!("server.hostname must not be empty");
+        }
+        if self.server.max_message_size == 0 {
+            bail!("server.max_message_size must be > 0");
+        }
+        if self.server.max_recipients == 0 {
+            bail!("server.max_recipients must be > 0");
+        }
+        if self.server.max_connections == 0 || self.server.max_connections_per_ip == 0 {
+            bail!("server connection limits must be > 0");
+        }
+        if self.server.max_line_len < 1000 {
+            bail!("server.max_line_len must be >= 1000 (RFC 5321 minimum)");
+        }
+        if self.listeners.is_empty() {
+            bail!("at least one [[listeners]] entry is required");
+        }
+        let needs_tls = self
+            .listeners
+            .iter()
+            .any(|l| matches!(l.mode, ListenerMode::StartTls | ListenerMode::ImplicitTls));
+        if needs_tls && self.tls.is_none() {
+            bail!("TLS listener configured but [tls] section is missing");
+        }
+        if self.queue.max_concurrency == 0 {
+            bail!("queue.max_concurrency must be > 0");
+        }
+        if self.outbound.ehlo_domain.trim().is_empty() {
+            bail!("outbound.ehlo_domain must not be empty");
+        }
+        Ok(())
     }
 
     pub fn to_server_config(&self) -> ServerConfig {
@@ -94,6 +240,7 @@ impl MxwireConfig {
                 max_connections_per_ip: self.server.max_connections_per_ip,
                 session_timeout: Duration::from_secs(self.server.session_timeout_secs),
                 command_timeout: Duration::from_secs(self.server.command_timeout_secs),
+                max_line_len: self.server.max_line_len,
             },
         }
     }
@@ -105,6 +252,7 @@ impl MxwireConfig {
                 bind_addr: l.bind,
                 mode: l.mode,
                 require_auth: l.require_auth,
+                require_tls_for_auth: l.require_tls_for_auth,
             })
             .collect()
     }
@@ -117,5 +265,13 @@ impl MxwireConfig {
             max_age_secs: self.queue.max_age_secs,
             max_attempts: self.queue.max_attempts,
         }
+    }
+
+    pub fn to_rate_limit_config(&self) -> Option<RateLimitConfig> {
+        self.rate_limit.as_ref().map(|r| RateLimitConfig {
+            window: Duration::from_secs(r.window_secs),
+            max_messages_per_ip: r.max_messages_per_ip,
+            max_messages_per_user: r.max_messages_per_user,
+        })
     }
 }

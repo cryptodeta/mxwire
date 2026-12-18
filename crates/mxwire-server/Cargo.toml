@@ -1,6 +1,6 @@
 [package]
 name = "mxwire-server"
-description = "Async Tokio SMTP server (ports 25, 465, 587) with pluggable anti-spam and delivery hooks"
+description = "Async Tokio SMTP server (ports 25, 465, 587) with STARTTLS, AUTH, virtual routing, rate limiting, and mxshield hooks"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,12 +14,17 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
+chrono.workspace = true
+mxwire-auth.workspace = true
 mxwire-proto.workspace = true
 mxwire-queue.workspace = true
 mxwire-tls.workspace = true
+reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true
+uuid.workspace = true

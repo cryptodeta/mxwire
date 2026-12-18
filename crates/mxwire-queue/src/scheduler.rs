@@ -22,14 +22,41 @@ pub trait DeliveryHandler: Send + Sync + 'static {
     async fn deliver(&self, message: &QueuedMessage, body: &[u8]) -> DeliveryOutcome;
 }
 
-/// Asynchronous mail queue worker with bounded concurrency and exponential backoff.
-#[derive(Debug)]
+/// Pluggable hook invoked when a queued message permanently bounces (5xx or retry expiry),
+/// typically used to generate and enqueue an RFC 3464 DSN bounce message.
+#[async_trait]
+pub trait BounceHandler: Send + Sync + 'static {
+    async fn on_bounce(&self, message: &QueuedMessage, reason: &str);
+}
+
+/// Default no-op bounce handler.
+#[derive(Debug, Default)]
+pub struct NoopBounceHandler;
+
+#[async_trait]
+impl BounceHandler for NoopBounceHandler {
+    async fn on_bounce(&self, _message: &QueuedMessage, _reason: &str) {}
+}
+
+/// Asynchronous mail queue worker with bounded concurrency, exponential backoff,
+/// and RFC 3464 DSN bounce callback support.
 pub struct QueueScheduler<S: QueueStore + 'static, H: DeliveryHandler> {
     store: Arc<S>,
     handler: Arc<H>,
+    bounce_handler: Arc<dyn BounceHandler>,
     retry_policy: RetryPolicy,
     poll_interval: Duration,
     max_concurrency: usize,
+}
+
+impl<S: QueueStore + 'static, H: DeliveryHandler> std::fmt::Debug for QueueScheduler<S, H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueueScheduler")
+            .field("retry_policy", &self.retry_policy)
+            .field("poll_interval", &self.poll_interval)
+            .field("max_concurrency", &self.max_concurrency)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: QueueStore + 'static, H: DeliveryHandler> QueueScheduler<S, H> {
@@ -43,10 +70,17 @@ impl<S: QueueStore + 'static, H: DeliveryHandler> QueueScheduler<S, H> {
         Self {
             store,
             handler,
+            bounce_handler: Arc::new(NoopBounceHandler),
             retry_policy,
             poll_interval,
             max_concurrency: max_concurrency.max(1),
         }
+    }
+
+    /// Attach a `BounceHandler` to generate RFC 3464 DSN bounces on permanent failure or retry expiry.
+    pub fn with_bounce_handler(mut self, bounce_handler: Arc<dyn BounceHandler>) -> Self {
+        self.bounce_handler = bounce_handler;
+        self
     }
 
     /// Process a single batch of due messages (useful for deterministic tests and CLI flushes).
@@ -67,6 +101,7 @@ impl<S: QueueStore + 'static, H: DeliveryHandler> QueueScheduler<S, H> {
             };
             let store = Arc::clone(&self.store);
             let handler = Arc::clone(&self.handler);
+            let bounce_handler = Arc::clone(&self.bounce_handler);
             let policy = self.retry_policy.clone();
 
             tasks.push(tokio::spawn(async move {
@@ -77,7 +112,7 @@ impl<S: QueueStore + 'static, H: DeliveryHandler> QueueScheduler<S, H> {
                 };
                 let Ok(body) = store.read_body(id).await else {
                     let _ = store
-                        .mark_bounced(id, "message body missing from queue store".to_string())
+                        .mark_corrupt(id, "message body missing from queue store".to_string())
                         .await;
                     return;
                 };
@@ -89,7 +124,9 @@ impl<S: QueueStore + 'static, H: DeliveryHandler> QueueScheduler<S, H> {
                     }
                     DeliveryOutcome::PermanentFailure(reason) => {
                         warn!(queue_id = %id, %reason, "permanent delivery failure; bouncing");
-                        let _ = store.mark_bounced(id, reason).await;
+                        if let Ok(bounced) = store.mark_bounced(id, reason.clone()).await {
+                            bounce_handler.on_bounce(&bounced, &reason).await;
+                        }
                     }
                     DeliveryOutcome::TransientFailure(reason) => {
                         let age_secs = (Utc::now() - in_flight.created_at).num_seconds();
@@ -100,7 +137,9 @@ impl<S: QueueStore + 'static, H: DeliveryHandler> QueueScheduler<S, H> {
                                 %reason,
                                 "retry limit reached; bouncing"
                             );
-                            let _ = store.mark_bounced(id, reason).await;
+                            if let Ok(bounced) = store.mark_bounced(id, reason.clone()).await {
+                                bounce_handler.on_bounce(&bounced, &reason).await;
+                            }
                         } else {
                             let delay = policy.next_delay(in_flight.attempts);
                             let next_at = Utc::now()

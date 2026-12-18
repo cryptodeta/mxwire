@@ -1,14 +1,19 @@
-//! Async outbound SMTP delivery client with MX routing abstraction,
-//! STARTTLS / MTA-STS / DANE policy enforcement, and RFC 3464 DSN bounce generation.
+//! Async outbound SMTP & LMTP (RFC 2033) delivery client with Hickory DNS MX/A/AAAA routing,
+//! STARTTLS / Implicit TLS / MTA-STS / DANE enforcement, DKIM signing, sender-dependent relayhosts,
+//! and RFC 3464 DSN bounce generation.
 
 mod client;
 mod dsn;
 mod error;
+mod lmtp;
 mod mx;
 
 pub use client::{
     AuthCredentials, ClientConfigOptions, DeliveryReport, OutboundMessage, SmtpClient,
 };
-pub use dsn::DsnReport;
+pub use dsn::{DsnReport, QueueDsnBounceHandler};
 pub use error::ClientError;
-pub use mx::{MxResolver, MxTarget, StaticMxResolver};
+pub use lmtp::{LmtpClient, LmtpDeliveryReport, LmtpRecipientStatus};
+pub use mx::{
+    HickoryMxResolver, MxResolver, MxTarget, RelayHost, SenderRelayMap, StaticMxResolver,
+};

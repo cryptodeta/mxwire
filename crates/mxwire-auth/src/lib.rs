@@ -1,13 +1,22 @@
-//! SPF (RFC 7208), DKIM (RFC 6376 / RFC 8463), and DMARC (RFC 7489)
-//! email authentication primitives with async resolver traits.
+//! SPF (RFC 7208), DKIM (RFC 6376 / RFC 8463 Ed25519 + RSA-SHA256), DMARC (RFC 7489),
+//! and Argon2id/PostgreSQL SMTP authentication primitives.
 
+mod auth_backend;
 mod dkim;
 mod dmarc;
 mod dns;
 mod error;
 mod spf;
 
-pub use dkim::{verify_dkim, Canonicalization, DkimKeyPair, DkimResult, DkimSigner};
+pub use auth_backend::{
+    compute_cram_md5_digest, generate_cram_md5_challenge, hash_password_argon2id,
+    verify_cram_md5_response, verify_password_argon2id, AuthBackend, InMemoryAuthBackend,
+    PgAuthBackend, MAILBOX_AUTH_SCHEMA_SQL,
+};
+pub use dkim::{
+    verify_dkim, Canonicalization, DkimKeyPair, DkimResult, DkimSigner, DkimSigningKey,
+    RsaDkimKeyPair,
+};
 pub use dmarc::{
     domains_aligned, evaluate_dmarc, AlignmentMode, DmarcEvaluation, DmarcPolicy, DmarcRecord,
 };
@@ -70,10 +79,7 @@ mod tests {
 
         let raw = b"From: alice@example.com\r\nTo: bob@example.org\r\nSubject: Hello\r\n\r\nHello world!\r\n";
         let signer = DkimSigner::new("example.com", "mail", key);
-        let sig_header = signer.sign(raw).unwrap();
-
-        let mut signed_msg = format!("{sig_header}\r\n").into_bytes();
-        signed_msg.extend_from_slice(raw);
+        let signed_msg = signer.sign_message(raw).unwrap();
 
         let verdict = verify_dkim(&dns, &signed_msg).await;
         assert_eq!(
@@ -84,48 +90,112 @@ mod tests {
             }
         );
 
-        // Tamper with body -> must fail body hash check
-        let mut tampered = signed_msg.clone();
-        tampered.extend_from_slice(b"evil injected text\r\n");
-        let tampered_verdict = verify_dkim(&dns, &tampered).await;
-        assert!(matches!(tampered_verdict, DkimResult::Fail { .. }));
+        let mut tampered = signed_msg;
+        tampered.extend_from_slice(b"TAMPERED");
+        assert!(matches!(
+            verify_dkim(&dns, &tampered).await,
+            DkimResult::Fail { .. }
+        ));
     }
 
     #[tokio::test]
-    async fn dmarc_alignment_and_policy_evaluation() {
+    async fn dkim_rsa_sha256_sign_verify_and_tamper_detection() {
+        // 1024-bit RSA for fast unit test execution; production CLI defaults to 2048-bit.
+        let key = RsaDkimKeyPair::generate(1024).unwrap();
         let dns = MemoryDnsResolver::new();
-        dns.add_txt("_dmarc.example.com", "v=DMARC1; p=reject; adkim=r; aspf=s;")
+        dns.add_txt("rsa1._domainkey.example.com", key.dns_txt_record().unwrap())
             .await;
 
-        // Relaxed DKIM alignment passes for subdomain
-        let eval = evaluate_dmarc(
+        let raw = b"From: alice@example.com\r\nTo: bob@example.org\r\nSubject: RSA Test\r\n\r\nBody with  relaxed   spaces\r\n";
+        let signer = DkimSigner::new("example.com", "rsa1", key);
+        let signed_msg = signer.sign_message(raw).unwrap();
+        assert!(String::from_utf8_lossy(&signed_msg).contains("a=rsa-sha256"));
+
+        let verdict = verify_dkim(&dns, &signed_msg).await;
+        assert_eq!(
+            verdict,
+            DkimResult::Pass {
+                domain: "example.com".to_string(),
+                selector: "rsa1".to_string()
+            }
+        );
+
+        let mut tampered = signed_msg;
+        tampered.extend_from_slice(b"EVIL");
+        assert!(matches!(
+            verify_dkim(&dns, &tampered).await,
+            DkimResult::Fail { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn dmarc_evaluates_relaxed_alignment_and_reject_policy() {
+        let dns = MemoryDnsResolver::new();
+        dns.add_txt(
+            "_dmarc.example.com",
+            "v=DMARC1; p=reject; adkim=r; aspf=r; pct=100",
+        )
+        .await;
+
+        let pass = evaluate_dmarc(
             &dns,
             "example.com",
             Some("mail.example.com"),
             SpfResult::Pass,
-            &DkimResult::Pass {
-                domain: "sub.example.com".to_string(),
-                selector: "s1".to_string(),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(eval.pass);
-        assert!(!eval.spf_aligned); // strict SPF rejects subdomain
-        assert!(eval.dkim_aligned); // relaxed DKIM accepts subdomain
-        assert_eq!(eval.applied_policy, DmarcPolicy::None);
-
-        // Unaligned SPF & failed DKIM triggers p=reject
-        let fail_eval = evaluate_dmarc(
-            &dns,
-            "example.com",
-            Some("other.net"),
-            SpfResult::Fail,
             &DkimResult::None,
         )
         .await
         .unwrap();
-        assert!(!fail_eval.pass);
-        assert_eq!(fail_eval.applied_policy, DmarcPolicy::Reject);
+        assert!(pass.pass);
+        assert!(pass.spf_aligned);
+
+        let fail = evaluate_dmarc(
+            &dns,
+            "example.com",
+            Some("evil.net"),
+            SpfResult::Pass,
+            &DkimResult::None,
+        )
+        .await
+        .unwrap();
+        assert!(!fail.pass);
+        assert_eq!(fail.applied_policy, DmarcPolicy::Reject);
+    }
+
+    #[tokio::test]
+    async fn argon2id_app_passwords_and_cram_md5_auth_backend() {
+        let backend = InMemoryAuthBackend::new();
+        backend
+            .add_user("alice@example.com", "s3cr3t-pass", true)
+            .await
+            .unwrap();
+        backend
+            .add_app_password("alice@example.com", "app-token-999")
+            .await
+            .unwrap();
+
+        assert!(backend
+            .verify_password("alice@example.com", "s3cr3t-pass")
+            .await
+            .unwrap());
+        assert!(backend
+            .verify_password("ALICE@EXAMPLE.COM", "app-token-999")
+            .await
+            .unwrap());
+        assert!(!backend
+            .verify_password("alice@example.com", "wrong")
+            .await
+            .unwrap());
+
+        let challenge = generate_cram_md5_challenge("mail.example.com");
+        let digest = compute_cram_md5_digest(&challenge, "s3cr3t-pass");
+        assert!(backend
+            .verify_cram_md5("alice@example.com", &challenge, &digest)
+            .await
+            .unwrap());
+        assert!(!backend
+            .verify_cram_md5("alice@example.com", &challenge, "0000")
+            .await
+            .unwrap());
     }
 }

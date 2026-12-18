@@ -1,27 +1,34 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use mxwire_proto::{EnhancedStatusCode, SmtpReply};
 use rustls::ServerConfig as RustlsServerConfig;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex, Semaphore};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
 use crate::session::{handle_connection, SessionDeps};
 use crate::{
-    Authenticator, ListenerConfig, MailSink, NoopSpamFilter, RejectAllAuthenticator, ServerConfig,
-    ServerError, SpamFilterHook,
+    AcceptAllRecipientValidator, Authenticator, ListenerConfig, ListenerMode, MailSink,
+    NoopSpamFilter, RecipientValidator, RejectAllAuthenticator, ServerConfig, ServerError,
+    SlidingWindowRateLimiter, SpamFilterHook,
 };
 
-/// Async Tokio SMTP server with connection limiting and graceful shutdown.
+/// Async Tokio SMTP server with connection limiting, virtual routing, rate limiting,
+/// and graceful connection draining on shutdown.
 pub struct SmtpServer {
     config: ServerConfig,
     tls_acceptor: Option<TlsAcceptor>,
     authenticator: Arc<dyn Authenticator>,
+    recipient_validator: Arc<dyn RecipientValidator>,
     spam_filter: Arc<dyn SpamFilterHook>,
+    rate_limiter: Option<Arc<SlidingWindowRateLimiter>>,
     sink: Arc<dyn MailSink>,
 }
 
@@ -30,6 +37,7 @@ impl std::fmt::Debug for SmtpServer {
         f.debug_struct("SmtpServer")
             .field("config", &self.config)
             .field("tls_enabled", &self.tls_acceptor.is_some())
+            .field("rate_limiter_enabled", &self.rate_limiter.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -40,7 +48,9 @@ impl SmtpServer {
             config,
             tls_acceptor: None,
             authenticator: Arc::new(RejectAllAuthenticator),
+            recipient_validator: Arc::new(AcceptAllRecipientValidator),
             spam_filter: Arc::new(NoopSpamFilter),
+            rate_limiter: None,
             sink,
         }
     }
@@ -55,8 +65,18 @@ impl SmtpServer {
         self
     }
 
+    pub fn with_recipient_validator(mut self, validator: Arc<dyn RecipientValidator>) -> Self {
+        self.recipient_validator = validator;
+        self
+    }
+
     pub fn with_spam_filter(mut self, filter: Arc<dyn SpamFilterHook>) -> Self {
         self.spam_filter = filter;
+        self
+    }
+
+    pub fn with_rate_limiter(mut self, limiter: Arc<SlidingWindowRateLimiter>) -> Self {
+        self.rate_limiter = Some(limiter);
         self
     }
 
@@ -67,7 +87,8 @@ impl SmtpServer {
         Ok((listener, local_addr))
     }
 
-    /// Serve incoming SMTP connections on `listener` until `shutdown` signals `true`.
+    /// Serve incoming SMTP connections on `listener` until `shutdown` signals `true`,
+    /// then gracefully drain active sessions.
     pub async fn serve(
         self: Arc<Self>,
         listener: TcpListener,
@@ -75,10 +96,15 @@ impl SmtpServer {
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), ServerError> {
         let local_addr = listener.local_addr()?;
+        let require_tls_for_auth = listener_cfg.require_tls_for_auth.unwrap_or_else(|| {
+            listener_cfg.mode != ListenerMode::Plain && self.tls_acceptor.is_some()
+        });
+
         info!(
             %local_addr,
             mode = ?listener_cfg.mode,
             require_auth = listener_cfg.require_auth,
+            require_tls_for_auth,
             "mxwire SMTP listener started"
         );
 
@@ -91,30 +117,38 @@ impl SmtpServer {
             server_config: self.config.clone(),
             mode: listener_cfg.mode,
             require_auth: listener_cfg.require_auth,
+            require_tls_for_auth,
             tls_acceptor: self.tls_acceptor.clone(),
             authenticator: Arc::clone(&self.authenticator),
+            recipient_validator: Arc::clone(&self.recipient_validator),
             spam_filter: Arc::clone(&self.spam_filter),
+            rate_limiter: self.rate_limiter.clone(),
             sink: Arc::clone(&self.sink),
         });
 
+        let mut active_tasks: JoinSet<()> = JoinSet::new();
+
         loop {
+            // Reap finished session tasks without blocking
+            while active_tasks.try_join_next().is_some() {}
+
             tokio::select! {
-                accept_res = listener.accept() => {
-                    let (mut stream, peer_addr) = match accept_res {
+                accepted = listener.accept() => {
+                    let (mut stream, peer_addr) = match accepted {
                         Ok(pair) => pair,
                         Err(e) => {
-                            warn!(error = %e, "TCP accept error");
+                            warn!(error = %e, "failed to accept TCP connection");
                             continue;
                         }
                     };
                     let peer_ip = peer_addr.ip();
 
-                    let Ok(permit) = global_sem.clone().try_acquire_owned() else {
+                    let Ok(permit) = Arc::clone(&global_sem).try_acquire_owned() else {
                         let reply = SmtpReply::temp_fail(
                             EnhancedStatusCode(4, 3, 2),
                             "Too many concurrent connections",
                         );
-                        let _ = stream.write_all(reply.to_wire().as_bytes()).await;
+                        let _ = timeout(Duration::from_secs(5), stream.write_all(reply.to_wire().as_bytes())).await;
                         continue;
                     };
 
@@ -127,7 +161,7 @@ impl SmtpServer {
                                 EnhancedStatusCode(4, 3, 2),
                                 "Too many connections from your IP",
                             );
-                            let _ = stream.write_all(reply.to_wire().as_bytes()).await;
+                            let _ = timeout(Duration::from_secs(5), stream.write_all(reply.to_wire().as_bytes())).await;
                             continue;
                         }
                         *entry += 1;
@@ -135,9 +169,10 @@ impl SmtpServer {
 
                     let deps = Arc::clone(&deps);
                     let ip_counts_clone = Arc::clone(&ip_conn_counts);
-                    tokio::spawn(async move {
+                    let session_shutdown = shutdown.clone();
+                    active_tasks.spawn(async move {
                         let _permit = permit;
-                        handle_connection(stream, peer_ip, deps).await;
+                        handle_connection(stream, peer_ip, deps, session_shutdown).await;
                         let mut counts = ip_counts_clone.lock().await;
                         if let Some(c) = counts.get_mut(&peer_ip) {
                             *c = c.saturating_sub(1);
@@ -149,7 +184,11 @@ impl SmtpServer {
                 }
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
-                        info!(%local_addr, "mxwire SMTP listener shutting down");
+                        info!(%local_addr, active = active_tasks.len(), "mxwire SMTP listener draining connections");
+                        let _ = timeout(Duration::from_secs(10), async {
+                            while active_tasks.join_next().await.is_some() {}
+                        }).await;
+                        info!(%local_addr, "mxwire SMTP listener stopped");
                         return Ok(());
                     }
                 }

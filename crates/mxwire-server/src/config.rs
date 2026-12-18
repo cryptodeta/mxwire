@@ -21,6 +21,9 @@ pub struct ListenerConfig {
     pub bind_addr: SocketAddr,
     pub mode: ListenerMode,
     pub require_auth: bool,
+    /// Enforce `AUTH` only over TLS (defaults to `true` on `StartTls`/`ImplicitTls` when `None`).
+    #[serde(default)]
+    pub require_tls_for_auth: Option<bool>,
 }
 
 /// Connection and session safety limits.
@@ -30,6 +33,13 @@ pub struct ConnectionLimits {
     pub max_connections_per_ip: usize,
     pub session_timeout: Duration,
     pub command_timeout: Duration,
+    /// Maximum byte length of a single SMTP command or DATA line (anti-DoS).
+    #[serde(default = "default_max_line_len")]
+    pub max_line_len: usize,
+}
+
+fn default_max_line_len() -> usize {
+    16 * 1024
 }
 
 impl Default for ConnectionLimits {
@@ -39,6 +49,25 @@ impl Default for ConnectionLimits {
             max_connections_per_ip: 32,
             session_timeout: Duration::from_secs(300),
             command_timeout: Duration::from_secs(60),
+            max_line_len: default_max_line_len(),
+        }
+    }
+}
+
+/// Sliding-window rate limit configuration for messages per IP and per authenticated user.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RateLimitConfig {
+    pub window: Duration,
+    pub max_messages_per_ip: usize,
+    pub max_messages_per_user: usize,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            window: Duration::from_secs(60),
+            max_messages_per_ip: 120,
+            max_messages_per_user: 60,
         }
     }
 }

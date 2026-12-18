@@ -3,22 +3,29 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use mxwire_auth::DkimSigner;
 use mxwire_proto::{
-    dot_stuff, EsmtpExtension, ForwardPath, MailParams, RcptParams, ReversePath, SmtpCommand,
-    SmtpReply,
+    dot_stuff, AuthMechanism, BodyType, EsmtpExtension, ForwardPath, MailParams, RcptParams,
+    ReversePath, SmtpCommand, SmtpReply,
 };
-use mxwire_tls::{build_client_config, TlsSecurityLevel};
+use mxwire_tls::{
+    build_client_config, build_dane_client_config, build_opportunistic_client_config,
+    TlsPolicySource, TlsSecurityLevel, TlsaRecord,
+};
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
-use tracing::debug;
+use tracing::{debug, info_span, Instrument};
 
-use crate::{ClientError, MxResolver, MxTarget};
+use crate::{ClientError, MxResolver, MxTarget, SenderRelayMap};
 
-/// Optional SASL PLAIN credentials for authenticated relay/submission.
+/// Maximum SMTP reply line length (anti-DoS bound).
+const MAX_REPLY_LINE_LEN: usize = 8 * 1024;
+
+/// Optional SASL credentials for authenticated relay/submission.
 #[derive(Debug, Clone)]
 pub struct AuthCredentials {
     pub username: String,
@@ -64,11 +71,25 @@ pub struct DeliveryReport {
     pub response_message: String,
 }
 
-/// Async outbound SMTP delivery client.
-#[derive(Debug, Clone)]
+/// Async outbound SMTP delivery client supporting STARTTLS, Implicit TLS (SMTPS),
+/// MTA-STS/DANE TLS policy, PIPELINING, 8BITMIME, SIZE, AUTH PLAIN/LOGIN,
+/// sender-dependent relayhosts, and RFC 6376 DKIM outbound signing.
+#[derive(Clone)]
 pub struct SmtpClient {
     options: ClientConfigOptions,
     tls_config: Arc<ClientConfig>,
+    dkim_signer: Option<Arc<DkimSigner>>,
+    relay_map: Option<Arc<SenderRelayMap>>,
+}
+
+impl std::fmt::Debug for SmtpClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpClient")
+            .field("options", &self.options)
+            .field("dkim_enabled", &self.dkim_signer.is_some())
+            .field("relay_map_enabled", &self.relay_map.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SmtpClient {
@@ -77,6 +98,8 @@ impl SmtpClient {
         Ok(Self {
             options,
             tls_config,
+            dkim_signer: None,
+            relay_map: None,
         })
     }
 
@@ -84,29 +107,68 @@ impl SmtpClient {
         Self {
             options,
             tls_config,
+            dkim_signer: None,
+            relay_map: None,
         }
     }
 
-    /// Resolve MX records for `recipient_domain` and attempt delivery in preference order.
-    pub async fn deliver_via_mx<R: MxResolver>(
+    /// Attach an RFC 6376 DKIM signer (Ed25519 or RSA-SHA256) to sign outbound messages automatically.
+    pub fn with_dkim_signer(mut self, signer: Arc<DkimSigner>) -> Self {
+        self.dkim_signer = Some(signer);
+        self
+    }
+
+    /// Attach a Mailcow-style sender-dependent relayhost lookup table.
+    pub fn with_sender_relay_map(mut self, map: Arc<SenderRelayMap>) -> Self {
+        self.relay_map = Some(map);
+        self
+    }
+
+    /// Resolve MX records (or sender-dependent relayhost) for `recipient_domain` and attempt delivery.
+    pub async fn deliver_via_mx<R: MxResolver + ?Sized>(
         &self,
         resolver: &R,
         recipient_domain: &str,
-        message: &OutboundMessage,
+        msg: &OutboundMessage,
     ) -> Result<DeliveryReport, ClientError> {
+        // Check sender-dependent relayhost first
+        if let Some(relay_map) = &self.relay_map {
+            if let Some(sender) = msg.mail_from.as_mailbox().map(ToString::to_string) {
+                if let Some(relay) = relay_map.lookup(&sender) {
+                    let mut opts = self.options.clone();
+                    if relay.auth.is_some() {
+                        opts.auth = relay.auth.clone();
+                    }
+                    let relay_client = SmtpClient {
+                        options: opts,
+                        tls_config: Arc::clone(&self.tls_config),
+                        dkim_signer: self.dkim_signer.clone(),
+                        relay_map: None,
+                    };
+                    return if relay.implicit_tls {
+                        relay_client
+                            .deliver_to_target_implicit_tls(&relay.target, msg)
+                            .await
+                    } else {
+                        relay_client.deliver_to_target(&relay.target, msg).await
+                    };
+                }
+            }
+        }
+
         let targets = resolver.resolve_mx(recipient_domain).await?;
         if targets.is_empty() {
             return Err(ClientError::NoMxTargets(recipient_domain.to_string()));
         }
 
         let mut last_err = None;
-        for target in targets {
-            match self.deliver_to_target(&target, message).await {
+        for target in &targets {
+            match self.deliver_to_target(target, msg).await {
                 Ok(report) => return Ok(report),
-                Err(err @ ClientError::PermanentSmtp { .. }) => return Err(err),
-                Err(err) => {
-                    debug!(mx = %target.exchange, error = %err, "MX attempt failed; trying next");
-                    last_err = Some(err);
+                Err(e @ ClientError::PermanentRemote { .. }) => return Err(e),
+                Err(e) => {
+                    debug!(exchange = %target.exchange, port = target.port, error = %e, "MX target failed; trying next");
+                    last_err = Some(e);
                 }
             }
         }
@@ -114,175 +176,400 @@ impl SmtpClient {
         Err(last_err.unwrap_or_else(|| ClientError::NoMxTargets(recipient_domain.to_string())))
     }
 
-    /// Deliver a message directly to a specific `MxTarget` (`host:port`).
+    /// Deliver a message directly to a specific `MxTarget` using plaintext or STARTTLS.
     pub async fn deliver_to_target(
         &self,
         target: &MxTarget,
-        message: &OutboundMessage,
+        msg: &OutboundMessage,
     ) -> Result<DeliveryReport, ClientError> {
-        let addr = format!("{}:{}", target.exchange, target.port);
-        let stream = timeout(self.options.connect_timeout, TcpStream::connect(&addr))
+        self.deliver_to_target_with_dane(target, msg, None).await
+    }
+
+    /// Deliver a message directly to a specific `MxTarget` with optional DANE TLSA records
+    /// from `mxwire_tls::PolicyEngine`.
+    pub async fn deliver_to_target_with_dane(
+        &self,
+        target: &MxTarget,
+        msg: &OutboundMessage,
+        dane_records: Option<Vec<TlsaRecord>>,
+    ) -> Result<DeliveryReport, ClientError> {
+        let span =
+            info_span!("smtp_client_deliver", exchange = %target.exchange, port = target.port);
+        self.deliver_starttls_inner(target, msg, dane_records)
+            .instrument(span)
+            .await
+    }
+
+    /// Deliver a message using Implicit TLS (SMTPS, typically port 465).
+    pub async fn deliver_to_target_implicit_tls(
+        &self,
+        target: &MxTarget,
+        msg: &OutboundMessage,
+    ) -> Result<DeliveryReport, ClientError> {
+        let span =
+            info_span!("smtps_client_deliver", exchange = %target.exchange, port = target.port);
+        async {
+            let addr = format!("{}:{}", target.exchange, target.port);
+            let tcp = timeout(self.options.connect_timeout, TcpStream::connect(&addr))
+                .await
+                .map_err(|_| ClientError::Timeout)??;
+
+            let server_name = ServerName::try_from(target.exchange.clone()).map_err(|e| {
+                ClientError::Tls(mxwire_tls::TlsError::Config(format!(
+                    "invalid TLS SNI '{}': {e}",
+                    target.exchange
+                )))
+            })?;
+
+            let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+            let tls_stream = timeout(
+                self.options.connect_timeout,
+                connector.connect(server_name, tcp),
+            )
             .await
             .map_err(|_| ClientError::Timeout)??;
 
-        let mut reader = BufReader::new(stream);
+            let mut reader = BufReader::new(tls_stream);
+            let greeting = read_reply(&mut reader, self.options.command_timeout).await?;
+            expect_code(&greeting, 220)?;
+
+            let exts = self.send_ehlo(&mut reader).await?;
+            let (code, response_message) = self
+                .authenticate_and_send_message(&mut reader, &exts, msg)
+                .await?;
+
+            Ok(DeliveryReport {
+                target: target.clone(),
+                tls_used: true,
+                response_code: code,
+                response_message,
+            })
+        }
+        .instrument(span)
+        .await
+    }
+
+    /// Deliver a message using an evaluated `EffectiveTlsPolicy` from `mxwire_tls::PolicyEngine`.
+    pub async fn deliver_with_policy(
+        &self,
+        target: &MxTarget,
+        msg: &OutboundMessage,
+        policy: &mxwire_tls::EffectiveTlsPolicy,
+    ) -> Result<DeliveryReport, ClientError> {
+        let mut opts = self.options.clone();
+        opts.tls_level = policy.level;
+        let client = SmtpClient {
+            options: opts,
+            tls_config: Arc::clone(&self.tls_config),
+            dkim_signer: self.dkim_signer.clone(),
+            relay_map: None,
+        };
+        let dane = match &policy.source {
+            TlsPolicySource::Dane(recs) => Some(recs.clone()),
+            _ => None,
+        };
+        client.deliver_to_target_with_dane(target, msg, dane).await
+    }
+
+    async fn deliver_starttls_inner(
+        &self,
+        target: &MxTarget,
+        msg: &OutboundMessage,
+        dane_records: Option<Vec<TlsaRecord>>,
+    ) -> Result<DeliveryReport, ClientError> {
+        let addr = format!("{}:{}", target.exchange, target.port);
+        let tcp = timeout(self.options.connect_timeout, TcpStream::connect(&addr))
+            .await
+            .map_err(|_| ClientError::Timeout)??;
+
+        let mut reader = BufReader::new(tcp);
+
+        // 220 greeting
         let greeting = read_reply(&mut reader, self.options.command_timeout).await?;
-        ensure_positive(&greeting)?;
+        expect_code(&greeting, 220)?;
 
-        let exts = send_ehlo(
-            &mut reader,
-            &self.options.ehlo_domain,
-            self.options.command_timeout,
-        )
-        .await?;
+        // Initial EHLO
+        let exts = self.send_ehlo(&mut reader).await?;
+        let remote_supports_starttls = exts.iter().any(|e| matches!(e, EsmtpExtension::StartTls));
 
-        let server_supports_starttls = exts.contains(&EsmtpExtension::StartTls);
-        let require_tls = matches!(
+        let must_tls = matches!(
             self.options.tls_level,
             TlsSecurityLevel::Encrypt
+                | TlsSecurityLevel::Verify
                 | TlsSecurityLevel::DaneOnly
                 | TlsSecurityLevel::MtaSts
-                | TlsSecurityLevel::Verify
         );
-        let try_tls = self.options.tls_level != TlsSecurityLevel::None && server_supports_starttls;
+        let want_tls = self.options.tls_level != TlsSecurityLevel::None && remote_supports_starttls;
 
-        if require_tls && !server_supports_starttls {
-            return Err(ClientError::TlsHandshake(format!(
-                "TLS required by policy {:?}, but {} does not advertise STARTTLS",
-                self.options.tls_level, target.exchange
-            )));
+        if must_tls && !remote_supports_starttls {
+            return Err(ClientError::Tls(mxwire_tls::TlsError::PolicyViolation {
+                domain: target.exchange.clone(),
+                reason: "remote MTA does not advertise STARTTLS".to_string(),
+            }));
         }
 
-        if try_tls {
-            send_cmd(
+        if want_tls {
+            write_cmd(
                 &mut reader,
                 &SmtpCommand::StartTls,
                 self.options.command_timeout,
             )
             .await?;
             let tls_reply = read_reply(&mut reader, self.options.command_timeout).await?;
-            ensure_positive(&tls_reply)?;
+            expect_code(&tls_reply, 220)?;
 
-            let tcp = reader.into_inner();
-            let connector = TlsConnector::from(Arc::clone(&self.tls_config));
-            let server_name = ServerName::try_from(target.exchange.clone())
-                .map_err(|e| ClientError::TlsHandshake(e.to_string()))?;
+            let server_name = ServerName::try_from(target.exchange.clone()).map_err(|e| {
+                ClientError::Tls(mxwire_tls::TlsError::Config(format!(
+                    "invalid TLS SNI '{}': {e}",
+                    target.exchange
+                )))
+            })?;
+
+            let tls_cfg = if let Some(recs) = dane_records.filter(|r| !r.is_empty()) {
+                build_dane_client_config(recs)?
+            } else if matches!(
+                self.options.tls_level,
+                TlsSecurityLevel::Verify | TlsSecurityLevel::MtaSts
+            ) {
+                Arc::clone(&self.tls_config)
+            } else {
+                // Opportunistic STARTTLS: prefer verified config if custom roots were injected,
+                // or opportunistic verifier for May/Encrypt when self-signed peer certs are used.
+                match self.options.tls_level {
+                    TlsSecurityLevel::May | TlsSecurityLevel::Encrypt => {
+                        build_opportunistic_client_config()?
+                    }
+                    _ => Arc::clone(&self.tls_config),
+                }
+            };
+
+            let connector = TlsConnector::from(tls_cfg);
+            let tcp_inner = reader.into_inner();
             let tls_stream = timeout(
                 self.options.connect_timeout,
-                connector.connect(server_name, tcp),
+                connector.connect(server_name, tcp_inner),
             )
             .await
-            .map_err(|_| ClientError::Timeout)?
-            .map_err(|e| ClientError::TlsHandshake(e.to_string()))?;
+            .map_err(|_| ClientError::Timeout)??;
 
             let mut tls_reader = BufReader::new(tls_stream);
-            // RFC 3207 §4.2: re-issue EHLO over TLS.
-            let _ = send_ehlo(
-                &mut tls_reader,
-                &self.options.ehlo_domain,
-                self.options.command_timeout,
-            )
-            .await?;
-            return self
-                .complete_transaction(&mut tls_reader, target, true, message)
-                .await;
-        }
+            // RFC 3207 §4.2: MUST re-issue EHLO after STARTTLS
+            let tls_exts = self.send_ehlo(&mut tls_reader).await?;
+            let (code, response_message) = self
+                .authenticate_and_send_message(&mut tls_reader, &tls_exts, msg)
+                .await?;
 
-        self.complete_transaction(&mut reader, target, false, message)
-            .await
+            Ok(DeliveryReport {
+                target: target.clone(),
+                tls_used: true,
+                response_code: code,
+                response_message,
+            })
+        } else {
+            let (code, response_message) = self
+                .authenticate_and_send_message(&mut reader, &exts, msg)
+                .await?;
+            Ok(DeliveryReport {
+                target: target.clone(),
+                tls_used: false,
+                response_code: code,
+                response_message,
+            })
+        }
     }
 
-    async fn complete_transaction<S>(
+    async fn send_ehlo<S>(
         &self,
         reader: &mut BufReader<S>,
-        target: &MxTarget,
-        tls_used: bool,
-        message: &OutboundMessage,
-    ) -> Result<DeliveryReport, ClientError>
+    ) -> Result<Vec<EsmtpExtension>, ClientError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        if let Some(creds) = &self.options.auth {
-            let mut plain = Vec::new();
-            plain.push(0);
-            plain.extend_from_slice(creds.username.as_bytes());
-            plain.push(0);
-            plain.extend_from_slice(creds.password.as_bytes());
-            let cmd = SmtpCommand::Auth {
-                mechanism: mxwire_proto::AuthMechanism::Plain,
-                initial_response: Some(B64.encode(plain)),
-            };
-            send_cmd(reader, &cmd, self.options.command_timeout).await?;
-            let reply = read_reply(reader, self.options.command_timeout).await?;
-            ensure_positive(&reply)?;
+        write_cmd(
+            reader,
+            &SmtpCommand::Ehlo {
+                domain: self.options.ehlo_domain.clone(),
+            },
+            self.options.command_timeout,
+        )
+        .await?;
+        let reply = read_reply(reader, self.options.command_timeout).await?;
+        expect_2xx(&reply)?;
+
+        let mut exts = Vec::new();
+        for line in reply.lines.iter().skip(1) {
+            if let Some(ext) = EsmtpExtension::parse_ehlo_line(line) {
+                exts.push(ext);
+            }
         }
+        Ok(exts)
+    }
+
+    async fn authenticate_and_send_message<S>(
+        &self,
+        reader: &mut BufReader<S>,
+        exts: &[EsmtpExtension],
+        msg: &OutboundMessage,
+    ) -> Result<(u16, String), ClientError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        // Optional SASL AUTH (PLAIN preferred, fallback to LOGIN)
+        if let Some(creds) = &self.options.auth {
+            let advertised_mechs: Vec<AuthMechanism> = exts
+                .iter()
+                .find_map(|e| match e {
+                    EsmtpExtension::Auth(m) => Some(m.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+
+            if advertised_mechs.contains(&AuthMechanism::Login)
+                && !advertised_mechs.contains(&AuthMechanism::Plain)
+            {
+                write_cmd(
+                    reader,
+                    &SmtpCommand::Auth {
+                        mechanism: AuthMechanism::Login,
+                        initial_response: None,
+                    },
+                    self.options.command_timeout,
+                )
+                .await?;
+                let c1 = read_reply(reader, self.options.command_timeout).await?;
+                expect_code(&c1, 334)?;
+                write_raw_line(
+                    reader.get_mut(),
+                    &format!("{}\r\n", B64.encode(creds.username.as_bytes())),
+                    self.options.command_timeout,
+                )
+                .await?;
+                let c2 = read_reply(reader, self.options.command_timeout).await?;
+                expect_code(&c2, 334)?;
+                write_raw_line(
+                    reader.get_mut(),
+                    &format!("{}\r\n", B64.encode(creds.password.as_bytes())),
+                    self.options.command_timeout,
+                )
+                .await?;
+                let ok = read_reply(reader, self.options.command_timeout).await?;
+                expect_code(&ok, 235)?;
+            } else {
+                let mut raw = Vec::new();
+                raw.push(0);
+                raw.extend_from_slice(creds.username.as_bytes());
+                raw.push(0);
+                raw.extend_from_slice(creds.password.as_bytes());
+                let token = B64.encode(raw);
+                write_cmd(
+                    reader,
+                    &SmtpCommand::Auth {
+                        mechanism: AuthMechanism::Plain,
+                        initial_response: Some(token),
+                    },
+                    self.options.command_timeout,
+                )
+                .await?;
+                let auth_reply = read_reply(reader, self.options.command_timeout).await?;
+                expect_code(&auth_reply, 235)?;
+            }
+        }
+
+        // Optional outbound DKIM signing prior to transmission
+        let payload_bytes: Vec<u8> = if let Some(signer) = &self.dkim_signer {
+            signer.sign_message(&msg.raw_data)?
+        } else {
+            msg.raw_data.clone()
+        };
+
+        let supports_size = exts.iter().any(|e| matches!(e, EsmtpExtension::Size(_)));
+        let supports_8bit = exts
+            .iter()
+            .any(|e| matches!(e, EsmtpExtension::EightBitMime));
+        let supports_pipelining = exts.iter().any(|e| matches!(e, EsmtpExtension::Pipelining));
+
+        let mail_params = MailParams {
+            size: supports_size.then_some(payload_bytes.len() as u64),
+            body: supports_8bit.then_some(BodyType::EightBitMime),
+            ..MailParams::default()
+        };
 
         let mail_cmd = SmtpCommand::MailFrom {
-            path: message.mail_from.clone(),
-            params: MailParams::default(),
+            path: msg.mail_from.clone(),
+            params: mail_params,
         };
-        send_cmd(reader, &mail_cmd, self.options.command_timeout).await?;
-        ensure_positive(&read_reply(reader, self.options.command_timeout).await?)?;
 
-        for rcpt in &message.rcpt_to {
-            let rcpt_cmd = SmtpCommand::RcptTo {
-                path: rcpt.clone(),
-                params: RcptParams::default(),
-            };
-            send_cmd(reader, &rcpt_cmd, self.options.command_timeout).await?;
-            ensure_positive(&read_reply(reader, self.options.command_timeout).await?)?;
+        if supports_pipelining {
+            // RFC 2920 PIPELINING: batch MAIL FROM + all RCPT TO + DATA in one flush
+            let mut batch = String::new();
+            batch.push_str(&mail_cmd.to_wire_line());
+            for rcpt in &msg.rcpt_to {
+                let rcpt_cmd = SmtpCommand::RcptTo {
+                    path: rcpt.clone(),
+                    params: RcptParams::default(),
+                };
+                batch.push_str(&rcpt_cmd.to_wire_line());
+            }
+            batch.push_str(&SmtpCommand::Data.to_wire_line());
+            write_raw_line(reader.get_mut(), &batch, self.options.command_timeout).await?;
+
+            let mf_reply = read_reply(reader, self.options.command_timeout).await?;
+            expect_2xx(&mf_reply)?;
+            for _ in &msg.rcpt_to {
+                let rcpt_reply = read_reply(reader, self.options.command_timeout).await?;
+                expect_2xx(&rcpt_reply)?;
+            }
+            let data_reply = read_reply(reader, self.options.command_timeout).await?;
+            expect_code(&data_reply, 354)?;
+        } else {
+            write_cmd(reader, &mail_cmd, self.options.command_timeout).await?;
+            let mf_reply = read_reply(reader, self.options.command_timeout).await?;
+            expect_2xx(&mf_reply)?;
+
+            for rcpt in &msg.rcpt_to {
+                write_cmd(
+                    reader,
+                    &SmtpCommand::RcptTo {
+                        path: rcpt.clone(),
+                        params: RcptParams::default(),
+                    },
+                    self.options.command_timeout,
+                )
+                .await?;
+                let rcpt_reply = read_reply(reader, self.options.command_timeout).await?;
+                expect_2xx(&rcpt_reply)?;
+            }
+
+            write_cmd(reader, &SmtpCommand::Data, self.options.command_timeout).await?;
+            let data_reply = read_reply(reader, self.options.command_timeout).await?;
+            expect_code(&data_reply, 354)?;
         }
 
-        send_cmd(reader, &SmtpCommand::Data, self.options.command_timeout).await?;
-        let data_ready = read_reply(reader, self.options.command_timeout).await?;
-        ensure_positive(&data_ready)?;
-
-        let stuffed = dot_stuff(&message.raw_data);
+        // Stream dot-stuffed payload + terminator with write timeout
+        let stuffed = dot_stuff(&payload_bytes);
         timeout(self.options.command_timeout, async {
             reader.get_mut().write_all(&stuffed).await?;
+            if !stuffed.ends_with(b"\r\n") {
+                reader.get_mut().write_all(b"\r\n").await?;
+            }
+            reader.get_mut().write_all(b".\r\n").await?;
             reader.get_mut().flush().await
         })
         .await
         .map_err(|_| ClientError::Timeout)??;
 
         let final_reply = read_reply(reader, self.options.command_timeout).await?;
-        ensure_positive(&final_reply)?;
+        expect_2xx(&final_reply)?;
 
-        let _ = send_cmd(reader, &SmtpCommand::Quit, self.options.command_timeout).await;
+        // Graceful QUIT
+        let _ = write_cmd(reader, &SmtpCommand::Quit, self.options.command_timeout).await;
         let _ = read_reply(reader, self.options.command_timeout).await;
 
-        Ok(DeliveryReport {
-            target: target.clone(),
-            tls_used,
-            response_code: final_reply.code,
-            response_message: final_reply.lines.join(" "),
-        })
+        Ok((final_reply.code, final_reply.lines.join(" ")))
     }
 }
 
-async fn send_ehlo<S>(
-    reader: &mut BufReader<S>,
-    domain: &str,
-    cmd_timeout: Duration,
-) -> Result<Vec<EsmtpExtension>, ClientError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let cmd = SmtpCommand::Ehlo {
-        domain: domain.to_string(),
-    };
-    send_cmd(reader, &cmd, cmd_timeout).await?;
-    let reply = read_reply(reader, cmd_timeout).await?;
-    ensure_positive(&reply)?;
-    Ok(reply
-        .lines
-        .iter()
-        .skip(1)
-        .filter_map(|l| EsmtpExtension::parse_ehlo_line(l))
-        .collect())
-}
-
-async fn send_cmd<S>(
+async fn write_cmd<S>(
     reader: &mut BufReader<S>,
     cmd: &SmtpCommand,
     cmd_timeout: Duration,
@@ -290,42 +577,65 @@ async fn send_cmd<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let wire = cmd.to_wire_line();
+    write_raw_line(reader.get_mut(), &cmd.to_wire_line(), cmd_timeout).await
+}
+
+async fn write_raw_line<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    data: &str,
+    cmd_timeout: Duration,
+) -> Result<(), ClientError> {
     timeout(cmd_timeout, async {
-        reader.get_mut().write_all(wire.as_bytes()).await?;
-        reader.get_mut().flush().await
+        writer.write_all(data.as_bytes()).await?;
+        writer.flush().await
     })
     .await
     .map_err(|_| ClientError::Timeout)??;
     Ok(())
 }
 
-async fn read_reply<S>(
-    reader: &mut BufReader<S>,
+async fn read_reply<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
     cmd_timeout: Duration,
-) -> Result<SmtpReply, ClientError>
-where
-    S: AsyncRead + Unpin,
-{
-    let mut code;
+) -> Result<SmtpReply, ClientError> {
+    let mut code: u16;
     let mut lines = Vec::new();
-    let mut buf = String::new();
 
     loop {
-        buf.clear();
-        let n = timeout(cmd_timeout, reader.read_line(&mut buf))
+        let mut buf = Vec::new();
+        let n = timeout(cmd_timeout, reader.read_until(b'\n', &mut buf))
             .await
             .map_err(|_| ClientError::Timeout)??;
         if n == 0 {
-            return Err(ClientError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "remote MTA closed connection",
+            return Err(ClientError::Protocol(
+                "unexpected EOF from remote MTA".to_string(),
+            ));
+        }
+        if buf.len() > MAX_REPLY_LINE_LEN {
+            return Err(ClientError::Protocol(
+                "SMTP reply line too long".to_string(),
+            ));
+        }
+        let line = String::from_utf8_lossy(&buf)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
+        if line.len() < 3 {
+            return Err(ClientError::Protocol(format!(
+                "malformed SMTP reply: '{line}'"
             )));
         }
-        let (line_code, cont, text) = SmtpReply::parse_line(&buf)?;
-        code = line_code;
+        let parsed_code: u16 = line[..3]
+            .parse()
+            .map_err(|_| ClientError::Protocol(format!("invalid SMTP reply code in '{line}'")))?;
+        code = parsed_code;
+        let sep = line.as_bytes().get(3).copied().unwrap_or(b' ');
+        let text = if line.len() > 4 {
+            line[4..].to_string()
+        } else {
+            String::new()
+        };
         lines.push(text);
-        if !cont {
+        if sep != b'-' {
             break;
         }
     }
@@ -333,20 +643,38 @@ where
     Ok(SmtpReply::multiline(code, lines))
 }
 
-fn ensure_positive(reply: &SmtpReply) -> Result<(), ClientError> {
-    if reply.is_positive() {
+fn expect_code(reply: &SmtpReply, expected: u16) -> Result<(), ClientError> {
+    if reply.code == expected {
         return Ok(());
     }
-    let message = reply.lines.join(" ");
-    if reply.is_transient_negative() {
-        Err(ClientError::TransientSmtp {
+    let msg = reply.lines.join(" ");
+    if (400..500).contains(&reply.code) {
+        Err(ClientError::TransientRemote {
             code: reply.code,
-            message,
+            message: msg,
         })
     } else {
-        Err(ClientError::PermanentSmtp {
+        Err(ClientError::PermanentRemote {
             code: reply.code,
-            message,
+            message: msg,
+        })
+    }
+}
+
+fn expect_2xx(reply: &SmtpReply) -> Result<(), ClientError> {
+    if (200..300).contains(&reply.code) {
+        return Ok(());
+    }
+    let msg = reply.lines.join(" ");
+    if (400..500).contains(&reply.code) {
+        Err(ClientError::TransientRemote {
+            code: reply.code,
+            message: msg,
+        })
+    } else {
+        Err(ClientError::PermanentRemote {
+            code: reply.code,
+            message: msg,
         })
     }
 }

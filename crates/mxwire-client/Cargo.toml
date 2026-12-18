@@ -1,6 +1,6 @@
 [package]
 name = "mxwire-client"
-description = "Async outbound SMTP delivery client with MX routing, MTA-STS/DANE TLS policy, and DSN bounces"
+description = "Async outbound SMTP & LMTP (RFC 2033) client with Hickory MX/A/AAAA routing, MTA-STS/DANE, DKIM, and RFC 3464 DSN"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,7 +15,10 @@ workspace = true
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
+hickory-resolver.workspace = true
+mxwire-auth.workspace = true
 mxwire-proto.workspace = true
+mxwire-queue.workspace = true
 mxwire-tls.workspace = true
 rustls.workspace = true
 serde.workspace = true
@@ -25,6 +28,6 @@ tokio-rustls.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-mxwire-queue.workspace = true
 mxwire-server.workspace = true
+rcgen.workspace = true
 tempfile.workspace = true

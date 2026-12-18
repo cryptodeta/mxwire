@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 pub enum AuthMechanism {
     Plain,
     Login,
+    CramMd5,
 }
 
 impl AuthMechanism {
@@ -14,6 +15,7 @@ impl AuthMechanism {
         match s.to_ascii_uppercase().as_str() {
             "PLAIN" => Some(Self::Plain),
             "LOGIN" => Some(Self::Login),
+            "CRAM-MD5" => Some(Self::CramMd5),
             _ => None,
         }
     }
@@ -22,6 +24,7 @@ impl AuthMechanism {
         match self {
             Self::Plain => "PLAIN",
             Self::Login => "LOGIN",
+            Self::CramMd5 => "CRAM-MD5",
         }
     }
 }
