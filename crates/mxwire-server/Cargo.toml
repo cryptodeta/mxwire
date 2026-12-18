@@ -1,0 +1,25 @@
+[package]
+name = "mxwire-server"
+description = "Async Tokio SMTP server (ports 25, 465, 587) with pluggable anti-spam and delivery hooks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+mxwire-proto.workspace = true
+mxwire-queue.workspace = true
+mxwire-tls.workspace = true
+rustls.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true

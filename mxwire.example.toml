@@ -1,0 +1,53 @@
+# mxwire standalone MTA configuration
+# Copy to mxwire.toml and customize for your domain.
+
+[server]
+hostname = "mail.example.com"
+max_message_size = 26214400 # 25 MiB
+max_recipients = 100
+max_connections = 512
+max_connections_per_ip = 32
+session_timeout_secs = 300
+command_timeout_secs = 60
+
+# Optional TLS certificate & private key (PEM) for STARTTLS and SMTPS (465)
+# [tls]
+# cert_path = "/etc/mxwire/tls/fullchain.pem"
+# key_path = "/etc/mxwire/tls/privkey.pem"
+
+[[listeners]]
+bind = "0.0.0.0:25"
+mode = "starttls"
+require_auth = false
+
+[[listeners]]
+bind = "0.0.0.0:587"
+mode = "starttls"
+require_auth = true
+
+# [[listeners]]
+# bind = "0.0.0.0:465"
+# mode = "implicit_tls"
+# require_auth = true
+
+[queue]
+data_dir = "./var/queue"
+poll_interval_secs = 5
+max_concurrency = 16
+initial_retry_secs = 60
+max_retry_secs = 14400
+backoff_multiplier = 2.0
+max_age_secs = 432000 # 5 days
+max_attempts = 20
+
+[outbound]
+ehlo_domain = "mail.example.com"
+connect_timeout_secs = 30
+command_timeout_secs = 60
+# Default TLS policy for outbound delivery: "may", "encrypt", "mta_sts", "dane"
+tls_level = "mta_sts"
+# Optional smarthost relay (host:port)
+# relay_host = "relay.example.net:587"
+
+[logging]
+level = "info"

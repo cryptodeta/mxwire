@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mxwire-proto",
+    "crates/mxwire-tls",
+    "crates/mxwire-auth",
+    "crates/mxwire-queue",
+    "crates/mxwire-server",
+    "crates/mxwire-client",
+    "crates/mxwire-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+authors = ["Foisal Islam <foisalislambd@users.noreply.github.com>"]
+repository = "https://github.com/foisalislambd/mxwire"
+homepage = "https://github.com/foisalislambd/mxwire"
+keywords = ["smtp", "mta", "email", "mta-sts", "dane"]
+categories = ["network-programming", "email"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+too_many_lines = "allow"
+doc_markdown = "allow"
+return_self_not_must_use = "allow"
+
+[workspace.dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = "0.26"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+webpki-roots = "0.26"
+
+mxwire-proto = { path = "crates/mxwire-proto", version = "0.1.0" }
+mxwire-tls = { path = "crates/mxwire-tls", version = "0.1.0" }
+mxwire-auth = { path = "crates/mxwire-auth", version = "0.1.0" }
+mxwire-queue = { path = "crates/mxwire-queue", version = "0.1.0" }
+mxwire-server = { path = "crates/mxwire-server", version = "0.1.0" }
+mxwire-client = { path = "crates/mxwire-client", version = "0.1.0" }

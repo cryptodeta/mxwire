@@ -1,0 +1,16 @@
+[package]
+name = "mxwire-proto"
+description = "RFC 5321/5322/4954/3207 SMTP protocol parser, state machine, and ESMTP codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
