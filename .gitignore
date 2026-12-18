@@ -6,3 +6,5 @@ Cargo.lock
 .DS_Store
 /var
 /queue-data
+reference/
+tools/__pycache__/
