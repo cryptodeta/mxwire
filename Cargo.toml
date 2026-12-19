@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT OR Apache-2.0"
@@ -69,9 +69,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 webpki-roots = "0.26"
 x509-parser = "0.16"
 
-mxwire-proto = { path = "crates/mxwire-proto", version = "0.2.0" }
-mxwire-tls = { path = "crates/mxwire-tls", version = "0.2.0" }
-mxwire-auth = { path = "crates/mxwire-auth", version = "0.2.0" }
-mxwire-queue = { path = "crates/mxwire-queue", version = "0.2.0" }
-mxwire-server = { path = "crates/mxwire-server", version = "0.2.0" }
-mxwire-client = { path = "crates/mxwire-client", version = "0.2.0" }
+mxwire-proto = { path = "crates/mxwire-proto", version = "0.1.0" }
+mxwire-tls = { path = "crates/mxwire-tls", version = "0.1.0" }
+mxwire-auth = { path = "crates/mxwire-auth", version = "0.1.0" }
+mxwire-queue = { path = "crates/mxwire-queue", version = "0.1.0" }
+mxwire-server = { path = "crates/mxwire-server", version = "0.1.0" }
+mxwire-client = { path = "crates/mxwire-client", version = "0.1.0" }
