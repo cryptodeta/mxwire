@@ -16,13 +16,13 @@ Guide for AI coding agents and contributors working on **mxwire** (the Rust SMTP
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/mxwire-proto` | RFC 5321/5322 SMTP command parser, FSM, ESMTP extensions (`PIPELINING`, `8BITMIME`, `SIZE`, `SMTPUTF8`, `CHUNKING`/`BDAT`), dot-stuffing, header normalization, bare-newline smuggling guard. |
-| `crates/mxwire-tls` | `rustls` (aws-lc-rs) STARTTLS & implicit TLS (SMTPS), MTA-STS (RFC 8461) policy fetcher/cache, DANE/TLSA (RFC 7672) verification, certificate reload. |
-| `crates/mxwire-auth` | SASL (`PLAIN`, `LOGIN`, `CRAM-MD5`, `XOAUTH2`), Argon2id password & app-password verification, `PgAuthBackend` (PostgreSQL), Ed25519 & RSA-2048 DKIM signing (RFC 6376). |
-| `crates/mxwire-queue` | Crash-safe atomic disk queue, exponential retry scheduler, DSN bounce generator (RFC 3464), queue inspection/flush/delete. |
-| `crates/mxwire-server` | Multi-listener async SMTP server (25/465/587), postscreen pregreet guard, greylisting, sliding-window rate limiter, virtual domain/alias/catch-all router, `mxshield` HTTP & Milter hooks, Prometheus `/metrics` & `/healthz` server. |
-| `crates/mxwire-client` | Outbound SMTP & LMTP delivery client, MX resolution (`hickory-resolver`), sender-dependent relayhosts, TLS policy enforcement. |
-| `crates/mxwire-cli` | `mxwire` binary: `serve`, `queue`, `dkim`, `test-mta-sts` (`check-tls`). |
+| `src/proto` | RFC 5321/5322 SMTP command parser, FSM, ESMTP extensions (`PIPELINING`, `8BITMIME`, `SIZE`, `SMTPUTF8`, `CHUNKING`/`BDAT`), dot-stuffing, header normalization, bare-newline smuggling guard. |
+| `src/tls` | `rustls` (aws-lc-rs) STARTTLS & implicit TLS (SMTPS), MTA-STS (RFC 8461) policy fetcher/cache, DANE/TLSA (RFC 7672) verification, certificate reload. |
+| `src/auth` | SASL (`PLAIN`, `LOGIN`, `CRAM-MD5`, `XOAUTH2`), Argon2id password & app-password verification, `PgAuthBackend` (PostgreSQL), Ed25519 & RSA-2048 DKIM signing (RFC 6376). |
+| `src/queue` | Crash-safe atomic disk queue, exponential retry scheduler, DSN bounce generator (RFC 3464), queue inspection/flush/delete. |
+| `src/server` | Multi-listener async SMTP server (25/465/587), postscreen pregreet guard, greylisting, sliding-window rate limiter, virtual domain/alias/catch-all router, `mxshield` HTTP & Milter hooks, Prometheus `/metrics` & `/healthz` server. |
+| `src/client` | Outbound SMTP & LMTP delivery client, MX resolution (`hickory-resolver`), sender-dependent relayhosts, TLS policy enforcement. |
+| `src/main.rs` | `mxwire` binary: `serve`, `queue`, `dkim`, `test-mta-sts` (`check-tls`). |
 
 ## 3. Non-Negotiable Engineering & Security Invariants
 
@@ -50,7 +50,7 @@ Live PostgreSQL integration test (requires a running PostgreSQL instance):
 
 ```bash
 DATABASE_URL=postgres://mxwire:mxwire@127.0.0.1:5432/mxwire_test \
-  cargo test -p mxwire-auth --test pg_live -- --ignored --nocapture
+  cargo test --test pg_live -- --ignored --nocapture
 ```
 
 ## 5. Release Process (`VERSION.md` Strict Semver Rule)
@@ -60,7 +60,7 @@ Releases are automated by `.github/workflows/release.yml` on push to `main`:
 - **Source of truth:** Root `VERSION.md` contains a single strict `X.Y.Z` semver line (e.g. `0.1.0`) and **must match** `[workspace.package].version` in `Cargo.toml`.
 - **Strict bump gate:** If `VERSION.md <= latest vX.Y.Z git tag`, CI logs a skip message and exits cleanly without creating a tag, GitHub Release, or GHCR image.
 - **Never create git tags manually.** To cut a new release, bump `VERSION.md` and `Cargo.toml` together in a PR/commit to `main`.
-- **crates.io Trusted Publishing (OIDC):** `.github/workflows/release.yml` authenticates via `rust-lang/crates-io-auth-action@v1` (`id-token: write`) with no long-lived API token secret and publishes all workspace crates in topological order (`mxwire-auth` -> `mxwire-proto` -> `mxwire-queue` -> `mxwire-tls` -> `mxwire-server` -> `mxwire-client` -> `mxwire-cli`). Keep internal `[workspace.dependencies]` versions in sync with `VERSION.md`.
+- **crates.io Trusted Publishing (OIDC):** `.github/workflows/release.yml` authenticates via `rust-lang/crates-io-auth-action@v1` (`id-token: write`) with no long-lived API token secret and publishes the single `mxwire` crate (`cargo publish --locked`). Keep `Cargo.toml` package version in sync with `VERSION.md`.
 
 ## 6. Porting & Progress Honesty Rules
 

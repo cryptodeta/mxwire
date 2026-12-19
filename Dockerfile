@@ -3,8 +3,8 @@
 FROM rust:1-bookworm AS builder
 WORKDIR /usr/src/mxwire
 
-COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
+COPY Cargo.toml Cargo.lock README.md ./
+COPY src ./src
 
 RUN cargo build --release --locked --bin mxwire
 

@@ -32,13 +32,19 @@
 
 | Crate | Description |
 | --- | --- |
-| `mxwire-proto` | SMTP command parser, state machine, ESMTP extensions, dot-stuffing & header normalization |
-| `mxwire-tls` | `rustls` TLS config, MTA-STS policy fetcher/verifier, DANE/TLSA verifier |
-| `mxwire-auth` | SASL backends (in-memory & PostgreSQL Argon2id), Ed25519/RSA DKIM signing |
-| `mxwire-queue` | Crash-safe disk queue, retry scheduler, DSN bounce generator |
-| `mxwire-server` | Multi-port async SMTP server, rate limiting, greylisting, routing, hooks, `/healthz` & `/metrics` |
-| `mxwire-client` | Outbound SMTP & LMTP client, MX lookup, sender-dependent relayhosts |
-| `mxwire-cli` | `mxwire` daemon & administration CLI |
+| `src/proto/` | SMTP command parser, state machine, ESMTP extensions, dot-stuffing & header normalization |
+| `src/tls/` | `rustls` TLS config, MTA-STS policy fetcher/verifier, DANE/TLSA verifier |
+| `src/auth/` | SASL backends (in-memory & PostgreSQL Argon2id), Ed25519/RSA DKIM signing |
+| `src/queue/` | Crash-safe disk queue, retry scheduler, DSN bounce generator |
+| `src/server/` | Multi-port async SMTP server, rate limiting, greylisting, routing, hooks, `/healthz` & `/metrics` |
+| `src/client/` | Outbound SMTP & LMTP client, MX lookup, sender-dependent relayhosts |
+| `src/main.rs` | `mxwire` daemon & administration CLI |
+
+## Install
+
+```bash
+cargo install mxwire
+```
 
 ## Quick Start
 
@@ -94,12 +100,12 @@ Live PostgreSQL integration test:
 
 ```bash
 DATABASE_URL=postgres://mxwire:mxwire@127.0.0.1:5432/mxwire_test \
-  cargo test -p mxwire-auth --test pg_live -- --ignored --nocapture
+  cargo test --test pg_live -- --ignored --nocapture
 ```
 
 ## Releases
 
-Releases are driven by root `VERSION.md` (strict `X.Y.Z` semver). Pushing to `main` with a version strictly greater than the latest `vX.Y.Z` tag triggers `.github/workflows/release.yml` to run the full quality gate, publish `ghcr.io/foisalislambd/mxwire`, and create a GitHub Release with release tarball and `SHA256SUMS.txt`. Equal or lower versions skip cleanly. Workspace crates (`mxwire-auth`, `mxwire-proto`, `mxwire-queue`, `mxwire-tls`, `mxwire-server`, `mxwire-client`, `mxwire-cli`) are also published to [crates.io](https://crates.io) automatically using GitHub Trusted Publishing (OIDC via `rust-lang/crates-io-auth-action@v1`).
+Releases are driven by root `VERSION.md` (strict `X.Y.Z` semver). Pushing to `main` with a version strictly greater than the latest `vX.Y.Z` tag triggers `.github/workflows/release.yml` to run the full quality gate, publish `ghcr.io/foisalislambd/mxwire`, and create a GitHub Release with release tarball and `SHA256SUMS.txt`. Equal or lower versions skip cleanly. Workspace crates (`src/auth/`, `src/proto/`, `src/queue/`, `src/tls/`, `src/server/`, `src/client/`, `src/main.rs`) are also published to [crates.io](https://crates.io) automatically using GitHub Trusted Publishing (OIDC via `rust-lang/crates-io-auth-action@v1`).
 
 ## Documentation
 
