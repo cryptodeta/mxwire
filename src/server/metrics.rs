@@ -64,11 +64,15 @@ impl ServerMetrics {
     }
 
     pub fn on_connection_close(&self) {
-        let _ = self
-            .active_connections
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(1))
-            });
+        let mut cur = self.active_connections.load(Ordering::Relaxed);
+        while let Err(next) = self.active_connections.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(1),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = next;
+        }
     }
 
     pub fn inc_messages_accepted(&self) {
