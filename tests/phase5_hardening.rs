@@ -110,7 +110,7 @@ async fn e2e_smtp_smuggling_rejects_bare_lf_cr_and_allows_valid_crlf() {
     }
 
     assert_eq!(metrics.snapshot().smuggling_rejections, 4);
-    assert!(store.list().await.unwrap().is_empty());
+    assert_eq!(store.list().await.unwrap().len(), 0);
 
     // 3. Valid canonical CRLF message succeeds
     {
