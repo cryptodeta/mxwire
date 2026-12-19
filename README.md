@@ -99,7 +99,7 @@ DATABASE_URL=postgres://mxwire:mxwire@127.0.0.1:5432/mxwire_test \
 
 ## Releases
 
-Releases are driven by root `VERSION.md` (strict `X.Y.Z` semver). Pushing to `main` with a version strictly greater than the latest `vX.Y.Z` tag triggers `.github/workflows/release.yml` to run the full quality gate, publish `ghcr.io/foisalislambd/mxwire`, and create a GitHub Release with release tarball and `SHA256SUMS.txt`. Equal or lower versions skip cleanly.
+Releases are driven by root `VERSION.md` (strict `X.Y.Z` semver). Pushing to `main` with a version strictly greater than the latest `vX.Y.Z` tag triggers `.github/workflows/release.yml` to run the full quality gate, publish `ghcr.io/foisalislambd/mxwire`, and create a GitHub Release with release tarball and `SHA256SUMS.txt`. Equal or lower versions skip cleanly. Workspace crates (`mxwire-auth`, `mxwire-proto`, `mxwire-queue`, `mxwire-tls`, `mxwire-server`, `mxwire-client`, `mxwire-cli`) are also published to [crates.io](https://crates.io) automatically using GitHub Trusted Publishing (OIDC via `rust-lang/crates-io-auth-action@v1`).
 
 ## Documentation
 
